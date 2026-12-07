@@ -31,6 +31,12 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Test local Workerd fixtures
+        timeout-minutes: 5
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run test:workerd
+
       - name: Type-check Worker
         run: npm run worker:typecheck
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,7 +41,7 @@ const workerPort = await unusedPort();
 const output = { text: "" };
 const child = spawn(wrangler, ["dev", "--config", join(testDirectory, "threadsDiscovery.wrangler.jsonc"), "--local", "--ip", "127.0.0.1", "--port", String(workerPort), "--var", `THREADS_FIXTURE_ORIGIN:http://127.0.0.1:${fixturePort}`], {
   cwd: repositoryRoot,
-  env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_LOG_PATH: `/private/tmp/threads-discovery-${process.pid}.log` },
+  env: { ...process.env, WRANGLER_SEND_METRICS: "false", WRANGLER_LOG_PATH: join(tmpdir(), `threads-discovery-${process.pid}.log`) },
   stdio: ["ignore", "pipe", "pipe"],
 });
 

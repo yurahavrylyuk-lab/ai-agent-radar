@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -116,7 +117,7 @@ async function runDiagnostic(mode) {
     env: {
       ...process.env,
       WRANGLER_SEND_METRICS: "false",
-      WRANGLER_LOG_PATH: `/private/tmp/rss-fetch-receiver-${process.pid}-${mode ?? "single"}.log`,
+      WRANGLER_LOG_PATH: join(tmpdir(), `rss-fetch-receiver-${process.pid}-${mode ?? "single"}.log`),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

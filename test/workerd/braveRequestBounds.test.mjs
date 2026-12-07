@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -114,7 +115,7 @@ const child = spawn(wrangler, [
   env: {
     ...process.env,
     WRANGLER_SEND_METRICS: "false",
-    WRANGLER_LOG_PATH: `/private/tmp/brave-request-bounds-${process.pid}.log`,
+    WRANGLER_LOG_PATH: join(tmpdir(), `brave-request-bounds-${process.pid}.log`),
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
