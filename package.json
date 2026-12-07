@@ -11,7 +11,9 @@
     "monitor": "tsx src/index.ts",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "test": "tsx --test test/**/*.test.ts",
+    "test": "tsx --test \"test/**/*.test.ts\"",
+    "test:typecheck": "tsc -p tsconfig.test.json",
+    "test:workerd": "node --test --test-concurrency=1 --test-timeout=90000 \"test/workerd/**/*.test.mjs\"",
     "test:rss-workerd": "node test/workerd/rssFetchReceiver.test.mjs",
     "test:threads-workerd": "node test/workerd/threadsDiscovery.test.mjs",
     "openai:test": "tsx src/openaiTest.ts",
@@ -33,7 +35,7 @@
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^22.15.30",
+    "@types/node": "^24.19.4",
     "tsx": "^4.20.3",
     "typescript": "^5.8.3",
     "wrangler": "^4.135.0"
