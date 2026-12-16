@@ -286,9 +286,7 @@ test("batch deadline covers stalled body and monotonic parsing boundary with no 
         if (phase === "parse") return jsonResponse(successfulBody);
         const stalled = () => new Promise<never>((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
         if (phase === "dispatch") return stalled();
-        const response = new Response(null);
-        Object.defineProperty(response, "text", { value: stalled });
-        return response;
+        return new Response(new ReadableStream<Uint8Array>({ pull: stalled }));
       }) as typeof fetch };
     await assert.rejects(geminiBatch.generateBatchWithGemini("batch", dependencies), /timed out after 90 seconds/);
     await assert.rejects(geminiBatch.generateBatchWithGemini("later", dependencies), /batch.*already started/i);
@@ -638,8 +636,9 @@ test("a successful malformed output is returned once without model hopping", asy
 test("an unreadable non-2xx body remains ambiguous and does not retry", async () => {
   const tracker = new MemoryTracker({ records: [], usageUnknown: false });
   let calls = 0;
-  const response = new Response(null, { status: 503, statusText: "Service Unavailable" });
-  Object.defineProperty(response, "text", { value: async () => { throw new Error("body stream failed"); } });
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull(controller) { controller.error(new Error("body stream failed")); },
+  }), { status: 503, statusText: "Service Unavailable" });
   await assert.rejects(generateWithGemini("test", {
     usageTracker: tracker,
     retryDelayMs: 0,
@@ -719,32 +718,83 @@ test("Gemini default deadline is 90 seconds and a response after the old boundar
   assert.equal(tracker.data.records[0]?.accountingStatus, "exact");
 });
 
-test("the Gemini deadline covers response-body reading and stops later same-cycle dispatches", async () => {
+for (const status of [200, 503]) {
+  test(`the Gemini deadline cancels a stalled HTTP ${status} body and stops later same-cycle dispatches`, async () => {
+    const tracker = new MemoryTracker({ records: [], usageUnknown: false });
+    const context = createGeminiCycleContext();
+    let calls = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull() { return new Promise<void>(() => {}); },
+      cancel() { cancelled = true; },
+    });
+    await assert.rejects(generateWithGemini("test", {
+      usageTracker: tracker, cycleContext: context, timeoutMs: 5,
+      fetchImplementation: async () => { calls++; return new Response(body, { status }); },
+    }), /timed out after 90 seconds/);
+    assert.equal(cancelled, true);
+    assert.equal(context.dispatchBlockedByTimeout, true);
+    assert.equal(tracker.data.records[0]?.accountingStatus, "transport_ambiguous");
+    assert.equal(tracker.data.records[0]?.ambiguityReason, "timeout");
+    await assert.rejects(generateWithGemini("later", {
+      usageTracker: tracker, cycleContext: context,
+      fetchImplementation: async () => { calls++; return jsonResponse(successfulBody); },
+    }), /stopped for this cycle/);
+    assert.equal(calls, 1);
+    assert.equal(tracker.data.records.length, 1);
+  });
+}
+
+for (const status of [200, 503]) {
+  test(`Gemini cancels oversized HTTP ${status} bodies without settling zero usage or redispatching`, async () => {
+    const tracker = new MemoryTracker({ records: [], usageUnknown: false });
+    const context = geminiBatch.createGeminiBatchCycleContext();
+    const prefix = JSON.stringify(status === 200 ? successfulBody : { error: { status: "UNAVAILABLE" } });
+    const limit = status === 200 ? 256 * 1024 : 16 * 1024;
+    const chunks = [new TextEncoder().encode(prefix.padEnd(limit)), Uint8Array.of(32)];
+    let offset = 0;
+    let cancelled = false;
+    const response = new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[offset++];
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() { cancelled = true; return new Promise<void>(() => {}); },
+    }, { highWaterMark: 0 }), { status });
+    await assert.rejects(geminiBatch.generateBatchWithGemini("test", {
+      usageTracker: tracker, environment: env, cycleContext: context, sleep: async () => {},
+      fetchImplementation: async () => response,
+    }), status === 200 ? /not valid JSON/ : /could not be read safely/);
+    assert.equal(cancelled, true);
+    assert.equal(context.providerDispatches, 1);
+    assert.equal(tracker.settlementCalls, 0);
+    assert.equal(tracker.data.records[0]?.accountingStatus, "transport_ambiguous");
+    assert.equal(tracker.data.records[0]?.ambiguityReason, "response_usage_unavailable");
+  });
+}
+
+test("Gemini preserves late structured status in a complete bounded error body", async () => {
   const tracker = new MemoryTracker({ records: [], usageUnknown: false });
-  const context = createGeminiCycleContext();
-  let calls = 0;
-  await assert.rejects(generateWithGemini("test", {
-    usageTracker: tracker,
-    cycleContext: context,
-    timeoutMs: 2,
-    fetchImplementation: (async (_url, init) => {
-      calls += 1;
-      const signal = init?.signal as AbortSignal;
-      return {
-        ok: true,
-        text: () => new Promise<string>((_resolve, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })),
-      } as Response;
-    }) as typeof fetch,
-  }), /timed out after 90 seconds/);
-  assert.equal(context.dispatchBlockedByTimeout, true);
-  assert.equal(tracker.data.records[0]?.ambiguityReason, "timeout");
-  await assert.rejects(generateWithGemini("later", {
-    usageTracker: tracker,
-    cycleContext: context,
-    fetchImplementation: (async () => { calls += 1; return jsonResponse(successfulBody); }) as typeof fetch,
-  }), /stopped for this cycle/);
-  assert.equal(calls, 1);
-  assert.equal(tracker.data.records.length, 1);
+  const context = geminiBatch.createGeminiBatchCycleContext();
+  const response = jsonResponse({ error: { message: "x".repeat(12_000), status: "PERMISSION_DENIED" } }, 503);
+  await assert.rejects(geminiBatch.generateBatchWithGemini("test", {
+    usageTracker: tracker, environment: env, cycleContext: context, sleep: async () => {},
+    fetchImplementation: async () => response,
+  }), /unconfirmed usage: HTTP 503/);
+  assert.equal(context.providerDispatches, 1);
+  assert.equal(tracker.data.records[0]?.accountingStatus, "transport_ambiguous");
+});
+
+test("Gemini parses and settles usage for a complete success body at the byte limit", async () => {
+  const tracker = new MemoryTracker({ records: [], usageUnknown: false });
+  const result = await generateWithGemini("test", {
+    usageTracker: tracker, environment: env,
+    fetchImplementation: async () => new Response(JSON.stringify(successfulBody).padEnd(256 * 1024)),
+  });
+  assert.equal(result.outputText, "GEMINI_OK");
+  assert.equal(tracker.settlementCalls, 1);
+  assert.equal(tracker.data.records[0]?.accountingStatus, "exact");
 });
 
 test("a monotonic deadline rejects a response whose synchronous parsing outlives it", async () => {

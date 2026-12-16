@@ -1,5 +1,12 @@
 # Daily Self-Improvement Summary
 
+## 2026-12-16 — Builder: Resend and Gemini response bounds
+
+- The isolated provider-hardening branch caps legacy Resend responses at 8 KiB and Gemini success and error responses at 256 KiB and 16 KiB, respectively. The reader counts streamed bytes, cancels incomplete streams on overflow or deadline abort, and parses complete response bodies. The frozen Resend sender is unchanged.
+- Complete reviewed Gemini failures retain the existing confirmed-zero classification. Incomplete or unreadable bodies use existing ambiguous accounting and do not authorize a retry. The longer bounded error parse preserves structured status that the previous string truncation could drop.
+- Four overflow regressions failed on the baseline. The focused set passed 120/120 after implementation. Full tests passed 898/898, Workerd fixtures passed 8/8, and build, Worker typecheck, generated-file and whitespace checks passed. The first full-suite attempt reached macOS's Unix socket path limit and the rerun used a shorter temporary directory.
+- Ready for independent Analyst review. The changes are local and provider requests in verification were synthetic.
+
 ## 2026-11-26 — Builder: Proposal 1 documentation reconciliation
 
 - Verified local and GitHub `main` at `6d6b4121e3075d8985d0dc2dd48983893e4b83b4` and inspected the Brave bounds, Email Feedback MVP, and feedback privacy/release preparation merge contents. Updated the current roadmap labels to reflect verified merge and publication, with approval, CI, deployment and activation evidence recorded separately.
