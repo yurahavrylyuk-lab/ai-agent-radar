@@ -1,3 +1,4 @@
+import { readBoundedProviderBody } from "../readBoundedProviderBody.js";
 import { APPROVED_GEMINI_MODELS, type ApprovedGeminiModel } from "../../config/geminiModels.js";
 import { checkGeminiUsage } from "../../services/geminiUsageGuard.js";
 import { classifyGeminiHttpFailure, isReviewedGeminiProviderFailure } from "../../services/geminiFailureClassification.js";
@@ -8,6 +9,9 @@ import type { AttemptRef, AttemptSettlement, GeminiAttemptTiming, MonitoringTele
 import type { GeminiBatchAttemptSummary, GeminiBatchRetrySkipReason, GeminiProviderFailureClass } from "../../types/index.js";
 import type { LlmResult } from "./types.js";
 
+// Allow space for JSON escaping and the usage/steps envelope around Batch's 24 KiB output limit.
+const GEMINI_SUCCESS_RESPONSE_BYTES = 256 * 1024;
+const GEMINI_ERROR_RESPONSE_BYTES = 16 * 1024;
 const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
 export const GEMINI_TIMEOUT_MS = 90_000;
 export const GEMINI_BATCH_CUTOFF_MS = 75_000;
@@ -384,10 +388,10 @@ async function generateWithGeminiPolicy(
         if (!responsePromise) throw new Error("Gemini fetch did not return a response promise.");
         response = await responsePromise;
         if (response.ok) {
-          const body = await response.text();
+          const body = await readBoundedProviderBody(response, GEMINI_SUCCESS_RESPONSE_BYTES, controller.signal);
           if (!deadlineExpired()) geminiResponse = JSON.parse(body) as GeminiResponse;
         } else {
-          errorBody = (await response.text()).slice(0, 10_000);
+          errorBody = await readBoundedProviderBody(response, GEMINI_ERROR_RESPONSE_BYTES, controller.signal);
           if (!deadlineExpired()) parsedErrorBody = parseErrorBody(errorBody);
         }
       } catch (error) {

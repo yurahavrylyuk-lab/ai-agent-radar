@@ -94,11 +94,75 @@ test("malformed or unexpected success responses are rejected", async () => {
   }), /unexpected success response/);
 });
 
-test("the 30-second deadline covers response-body parsing", async () => {
+for (const status of [200, 503]) {
+  test(`legacy Resend cancels an oversized HTTP ${status} response and sends once`, async () => {
+    let calls = 0;
+    let cancelled = false;
+    const prefix = JSON.stringify({ id: "email_123", message: "provider detail" });
+    const chunks = [new TextEncoder().encode(prefix.padEnd(8 * 1024)), Uint8Array.of(32)];
+    let offset = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[offset++];
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 });
+    await assert.rejects(sendWithResend(content, {
+      environment,
+      fetchImplementation: async () => { calls++; return new Response(body, { status }); },
+    }), status === 200 ? /invalid JSON/ : /byte limit/i);
+    assert.equal(cancelled, true);
+    assert.equal(calls, 1);
+  });
+
+  test(`the 30-second deadline cancels a stalled Resend HTTP ${status} body without resending`, async () => {
+    let calls = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull() { return new Promise<void>(() => {}); },
+      cancel() { cancelled = true; },
+    });
+    await assert.rejects(sendWithResend(content, {
+      environment, timeoutMs: 5,
+      fetchImplementation: async () => { calls++; return new Response(body, { status }); },
+    }), /timed out after 30 seconds/);
+    assert.equal(cancelled, true);
+    assert.equal(calls, 1);
+  });
+}
+
+test("legacy Resend accepts a complete body at the byte limit with UTF-8 split across chunks", async () => {
+  const json = JSON.stringify({ id: "email_é" });
+  const encoder = new TextEncoder();
+  const payload = encoder.encode(json + " ".repeat(8 * 1024 - encoder.encode(json).byteLength));
+  const split = payload.indexOf(0xc3) + 1;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(payload.subarray(0, split));
+      controller.enqueue(payload.subarray(split));
+      controller.close();
+    },
+  });
+  const result = await sendWithResend(content, { environment, fetchImplementation: async () => new Response(body) });
+  assert.deepEqual(result, { id: "email_é" });
+});
+
+test("legacy Resend redacts raw error text before truncating its diagnostic", async () => {
+  let calls = 0;
   await assert.rejects(sendWithResend(content, {
-    environment, timeoutMs: 5,
-    fetchImplementation: (async () => ({ ok: true, status: 200, statusText: "OK", json: () => new Promise(() => {}) }) as Response) as typeof fetch,
-  }), /timed out after 30 seconds/);
+    environment,
+    fetchImplementation: async () => {
+      calls++;
+      return new Response("x".repeat(990) + environment.RESEND_API_KEY, { status: 503 });
+    },
+  }), (error: Error) => {
+    assert.match(error.message, /HTTP 503/);
+    assert.doesNotMatch(error.message, /test-resen/);
+    return true;
+  });
+  assert.equal(calls, 1);
 });
 
 const frozenBody = JSON.stringify({ from: RESEND_ONBOARDING_SENDER, to: [environment.NOTIFICATION_EMAIL], subject: content.subject, text: content.text, html: content.html });

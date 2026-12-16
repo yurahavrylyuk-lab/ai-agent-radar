@@ -1,3 +1,4 @@
+import { readBoundedProviderBody } from "../readBoundedProviderBody.js";
 import type { DiscoveryEmailContent, EmailSendResult } from "../../types/index.js";
 import type { RuntimeEnvironment } from "../../services/radarRuntimeConfiguration.js";
 import type { DeliveryKey, ResendOutcome } from "../../services/emailDeliveryLedger.js";
@@ -124,8 +125,7 @@ function safeMessage(value: unknown, secrets: string[]): string {
   return secrets.reduce((safe, secret) => safe.replaceAll(secret, "[REDACTED]"), message);
 }
 
-async function safeErrorMessage(response: Response, secrets: string[]): Promise<string> {
-  const body = await response.text();
+function safeErrorMessage(body: string, secrets: string[]): string {
   try {
     const parsed = JSON.parse(body) as { message?: unknown; name?: unknown };
     const message = parsed.message ?? parsed.name;
@@ -133,7 +133,7 @@ async function safeErrorMessage(response: Response, secrets: string[]): Promise<
   } catch {
     // Fall through to a safely bounded raw response body.
   }
-  return safeMessage(body.slice(0, 1_000) || "No response body returned.", secrets);
+  return safeMessage(body || "No response body returned.", secrets).slice(0, 1_000);
 }
 
 export async function sendWithResend(
@@ -167,12 +167,13 @@ export async function sendWithResend(
       signal: controller.signal,
     }), abortPromise]);
     if (!response.ok) {
-      const message = await Promise.race([safeErrorMessage(response, secrets), abortPromise]);
+      const body = await readBoundedProviderBody(response, responseBytes, controller.signal);
+      const message = safeErrorMessage(body, secrets);
       throw new Error(`Resend email request failed: HTTP ${response.status} ${response.statusText}: ${message}`);
     }
     let data: unknown;
     try {
-      data = await Promise.race([response.json(), abortPromise]);
+      data = JSON.parse(await readBoundedProviderBody(response, responseBytes, controller.signal)) as unknown;
     } catch (error) {
       if (controller.signal.aborted) throw error;
       throw new Error("Resend API returned invalid JSON.");
