@@ -485,6 +485,7 @@ async function runBatchMonitoringCycleInternal(dependencies: BatchMonitoringDepe
   batch.retryAttempted = geminiCycleContext.retryAttempted;
   batch.retrySkipReason = geminiCycleContext.retrySkipReason;
   if (batch.latency) batch.latency.attemptTimings = geminiCycleContext.attemptTimings.map(timing => ({ ...timing }));
+  if (geminiCycleContext.responseDiagnostics.length > 0) batch.geminiResponseDiagnostics = geminiCycleContext.responseDiagnostics;
   result.geminiProviderAttempts = geminiCycleContext.providerDispatches;
   result.geminiRequestsByModel["gemini-3.8-flash"] = geminiCycleContext.providerDispatches;
   if (dependencies.onTelemetryCheckpoint) {

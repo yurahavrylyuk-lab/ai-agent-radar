@@ -14,13 +14,11 @@ const latencySnapshot: CycleSnapshotV1 = {
     version: 1, preFilterInputCount: 47, selectedCount: 24, selectorExcluded: 23,
     byteExcluded: 0, submittedCount: 24, promptBytes: 11_234, snippetBytesLimit: 192,
     thinkingMode: "low", executionMode: "synchronous",
-    attemptTimings: [{ ordinal: 1, requestStartedAt: "2026-10-23T08:00:02.125Z", elapsedMs: 75_331,
-      responseDiagnostics: { httpStatus: 200, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
-        responseParsing: "parsed", usageAvailable: true } }],
+    attemptTimings: [{ ordinal: 1, requestStartedAt: "2026-10-23T08:00:02.125Z", elapsedMs: 75_331 }],
   },
 };
 const rssSnapshot: CycleSnapshotV1 = {
-  ...latencySnapshot,
+  ...legacySnapshot,
   rssDiagnostics: {
     version: 1, status: "recorded", collectionStatus: "collected", health: "degraded",
     configuredFeeds: 4, attemptedFeeds: 4, succeededFeeds: 3, failedFeeds: 1,

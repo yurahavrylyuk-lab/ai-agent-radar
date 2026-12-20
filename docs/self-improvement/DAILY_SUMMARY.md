@@ -1,6 +1,13 @@
 # Daily Self-Improvement Summary
 
-## Builder — Bounded Gemini response diagnostics
+## Builder — PR #43 log-only Gemini diagnostics
+
+- Replaced the initial draft's D1 diagnostic extension with bounded `batch.geminiResponseDiagnostics` in the existing scheduled summary. It retains HTTP status, allowlisted provider error category, API version, approved model, response parsing state and validated usage availability, indexed by the existing attempt ordinal. The log accepts at most three exact, allowlisted objects.
+- Restored the historical snapshot validator and writers. A scheduled synthetic HTTP 400 produced all six log fields and excluded the provider canary. The exact production `d957343`, rollback `8aba141` and PR-base `16083a5` readers accepted the corrected scheduler snapshot and legacy rows after a disposable D1 restart. The current reader also accepted a subsequent rollback write. Snapshot bytes are identical with and without the log-only diagnostics.
+- The diagnostic fields are available only when the scheduled summary is emitted and captured. Availability and retention depend on effective Workers Logs collection, sampling and retention settings. They are operational observations and cannot substitute for durable usage or settlement evidence.
+- Local focused tests 100/100, full suite 905/905, Workerd fixtures 8/8, build, Worker typecheck and whitespace checks passed. No additional D1 calls, migrations, production changes or real provider requests. Response limits, accounting, retry and fallback rules remain unchanged. Row 87 remains untouched.
+
+## Builder — Bounded Gemini response diagnostics (initial draft, superseded)
 
 - Implemented on `codex/gemini-error-diagnostics` from verified main `16083a55b66237101e23f47ae561bfa528cce890`. Existing per-attempt cycle telemetry now carries HTTP status, allowlisted provider error category, API version, approved model, response parsing state and validated usage availability. The existing snapshot byte cap and maximum of three attempt timings remain in force.
 - Reused PR #41's bounded reader and retained its cancellation, 256 KiB success/16 KiB error limits and existing deadlines. Overflow gets a typed diagnostic. Diagnostics do not drive accounting, retries or failover. Provider prose, status text, prompts, response bodies and credentials do not enter the diagnostics or Gemini transport/HTTP errors.

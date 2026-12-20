@@ -52,9 +52,7 @@ try {
       accounting: { reserved: 0, exact: 1, confirmedZero: 0, ambiguous: 0, unavailable: false },
       latency: { version: 1, preFilterInputCount: 47, selectedCount: 24, selectorExcluded: 23, byteExcluded: 0,
         submittedCount: 24, promptBytes: 11234, snippetBytesLimit: 192, thinkingMode: "low", executionMode: "synchronous",
-        attemptTimings: [{ ordinal: 1, requestStartedAt: "2026-10-23T08:00:02.125Z", elapsedMs: 75331,
-          responseDiagnostics: { httpStatus: 200, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
-            responseParsing: "parsed", usageAvailable: true } }] },
+        attemptTimings: [{ ordinal: 1, requestStartedAt: "2026-10-23T08:00:02.125Z", elapsedMs: 75331 }] },
     },
     legacy: {
       version: 1, braveHealth: "healthy", rssHealth: "degraded", outage: false,
@@ -77,8 +75,7 @@ try {
     candidateCounts: { received: 60, unique: 41, submitted: 24 }, geminiDispatchCount: 1,
     delivery: { deliveryMode: "status_only", deliveryReason: "no_eligible_stories", analyzedStories: 0, rawStories: 0, replayStories: 0,
       emailAttempts: 1, emailOutcome: "accepted", historyOutcome: "not_required", finalizationReached: true },
-    accounting: { reserved: 0, exact: 1, confirmedZero: 0, ambiguous: 0, unavailable: false },
-    latency: expectedSnapshots.extended.latency, rssDiagnostics,
+    accounting: { reserved: 0, exact: 1, confirmedZero: 0, ambiguous: 0, unavailable: false }, rssDiagnostics,
   };
   const common = { rssCycle: { cycleId: "11111111-1111-4111-8111-111111111111", phase: "completed", snapshot: rssSnapshot }, rssRaw: rssSnapshot,
     legacyCycle: { phase: "started", rssDiagnostics: null }, corruptRejected: true, corruptSubreasonRejected: true };
@@ -94,5 +91,5 @@ try {
   const recovered = await (await fetch(`http://127.0.0.1:${secondPort}/read`)).json();
   assert.deepEqual(recovered, result.settled);
   await stop(second.child);
-  console.log("Workerd Gemini/RSS telemetry regression passed: failed batches rolled back and bounded Gemini and RSS diagnostics survived D1 restart/readback.");
+  console.log("Workerd Gemini/RSS telemetry regression passed: failed batches rolled back and bounded RSS evidence survived D1 restart/readback.");
 } finally { await rm(persistence, { recursive: true, force: true }); }

@@ -5,7 +5,8 @@ import { classifyGeminiHttpFailure, isReviewedGeminiProviderFailure } from "../.
 import { areGeminiTimestampsInSameUtcWindows } from "../../services/geminiAccountingWindows.js";
 import type { GeminiAmbiguityReason, GeminiUsageReservation, GeminiUsageStore } from "../../services/geminiUsageTracker.js";
 import type { RuntimeEnvironment } from "../../services/radarRuntimeConfiguration.js";
-import { geminiErrorCategory, type AttemptRef, type AttemptSettlement, type GeminiAttemptTiming, type GeminiResponseDiagnostics, type MonitoringTelemetry } from "../../services/monitoringTelemetry.js";
+import { geminiErrorCategory, type GeminiResponseDiagnostics } from "../../services/geminiResponseDiagnostics.js";
+import type { AttemptRef, AttemptSettlement, GeminiAttemptTiming, MonitoringTelemetry } from "../../services/monitoringTelemetry.js";
 import type { GeminiBatchAttemptSummary, GeminiBatchRetrySkipReason, GeminiProviderFailureClass } from "../../types/index.js";
 import type { LlmResult } from "./types.js";
 
@@ -72,6 +73,7 @@ export interface GeminiBatchCycleContext extends GeminiCycleContext {
   retryAttempted: boolean;
   retrySkipReason: GeminiBatchRetrySkipReason;
   attemptTimings: GeminiAttemptTiming[];
+  responseDiagnostics: GeminiResponseDiagnostics[];
   /** Original first-dispatch clock used by the bounded cross-provider admission gate. */
   deadlineStartedAtMonotonic?: number;
 }
@@ -79,7 +81,7 @@ export interface GeminiBatchCycleContext extends GeminiCycleContext {
 /** Create once per cycle; never replace this context to retry a consumed batch. */
 export function createGeminiBatchCycleContext(): GeminiBatchCycleContext {
   return { ...createGeminiCycleContext(), batchStarted: false, reservationAttempts: 0, reservations: 0, providerDispatches: 0,
-    attempts: [], retryEligible: false, retryAttempted: false, retrySkipReason: "none", attemptTimings: [] };
+    attempts: [], retryEligible: false, retryAttempted: false, retrySkipReason: "none", attemptTimings: [], responseDiagnostics: [] };
 }
 
 export interface GeminiDependencies {
@@ -316,6 +318,7 @@ async function generateWithGeminiPolicy(
       let response: Response | undefined;
       let parsedErrorBody: GeminiErrorBody | undefined;
       let geminiResponse: GeminiResponse | undefined;
+      let responseDiagnostics: GeminiResponseDiagnostics | undefined;
       let responseParsing: GeminiResponseDiagnostics["responseParsing"] = "not_parsed";
       let telemetryObservationFailed = false;
       let timingObservationFailed = false;
@@ -331,15 +334,17 @@ async function generateWithGeminiPolicy(
           ordinal: attempt as 1 | 2 | 3,
           requestStartedAt,
           elapsedMs: Number.isSafeInteger(elapsed) && elapsed >= 0 && elapsed <= 180_000 ? elapsed : null,
-          responseDiagnostics: {
-            httpStatus: status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
-            providerErrorCategory: geminiErrorCategory(parsedErrorBody?.error?.status),
-            apiVersion: GEMINI_API_VERSION,
-            model,
-            responseParsing,
-            usageAvailable: false,
-          },
         };
+        responseDiagnostics = {
+          ordinal: timing.ordinal,
+          httpStatus: status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+          providerErrorCategory: geminiErrorCategory(parsedErrorBody?.error?.status),
+          apiVersion: GEMINI_API_VERSION,
+          model,
+          responseParsing,
+          usageAvailable: false,
+        };
+        batchContext.responseDiagnostics.push(responseDiagnostics);
         batchContext.attemptTimings.push(timing);
       };
       const publishTiming = async (): Promise<void> => {
@@ -544,7 +549,7 @@ async function generateWithGeminiPolicy(
         throwIfTimingFailed();
         throw new Error("Gemini response did not include valid token usage.");
       }
-      if (timing?.responseDiagnostics) timing.responseDiagnostics.usageAvailable = true;
+      if (responseDiagnostics) responseDiagnostics.usageAvailable = true;
       const { thoughtTokens: _thoughtTokens, ...trackedUsage } = usage;
       try {
         await settleAttempt({ kind: "exact", usage: trackedUsage, evidence: {

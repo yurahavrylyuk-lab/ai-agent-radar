@@ -136,11 +136,12 @@ test("batch policy retries only reviewed confirmed-zero provider outcomes", asyn
     const attempts = item.attempts ?? 1;
     assert.deepEqual(models, Array.from({ length: attempts }, () => "gemini-3.8-flash"));
     assert.deepEqual([context.reservationAttempts, context.reservations, context.providerDispatches], [attempts, attempts, attempts]);
-    assert.deepEqual(context.attemptTimings.map(timing => timing.responseDiagnostics), Array.from({ length: attempts }, () => ({
+    assert.deepEqual(context.responseDiagnostics, Array.from({ length: attempts }, (_, index) => ({
+      ordinal: index + 1,
       httpStatus: item.httpStatus, providerErrorCategory: item.providerCategory ?? null, apiVersion: "v1beta", model: "gemini-3.8-flash",
       responseParsing: item.responseParsing ?? "parsed", usageAvailable: item.usageAvailable ?? false,
     })));
-    assert.doesNotMatch(JSON.stringify(context.attemptTimings), /PRIVATE_PROVIDER_MESSAGE_OR_CREDENTIAL|batch input|test-key/);
+    assert.doesNotMatch(JSON.stringify(context.responseDiagnostics), /PRIVATE_PROVIDER_MESSAGE_OR_CREDENTIAL|batch input|test-key/);
     assert.equal(context.providerAttempts, attempts);
     assert.equal(context.fallbacks, 0);
     assert.equal(context.analysesUsingFallbackModel, 0);
@@ -789,8 +790,8 @@ for (const status of [200, 503]) {
     }), status === 200 ? /not valid JSON/ : /could not be read safely/);
     assert.equal(cancelled, true);
     assert.equal(context.providerDispatches, 1);
-    assert.deepEqual(context.attemptTimings[0]?.responseDiagnostics, {
-      httpStatus: status, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
+    assert.deepEqual(context.responseDiagnostics[0], {
+      ordinal: 1, httpStatus: status, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
       responseParsing: "body_limit", usageAvailable: false,
     });
     assert.equal(tracker.settlementCalls, 0);
