@@ -1,3 +1,4 @@
+import { acquireScheduledDay } from "./services/dailyAdmission.js";
 import { D1BraveUsageStore } from "./services/d1BraveUsageStore.js";
 import { D1DiscoveryHistory } from "./services/d1DiscoveryHistory.js";
 import { D1GeminiUsageStore } from "./services/d1GeminiUsageStore.js";
@@ -21,7 +22,7 @@ import { createMonitoringRuntimeConfiguration } from "./services/radarRuntimeCon
 import { createGeminiBatchCycleContext, generateBatchWithGemini } from "./tools/llm/gemini.js";
 import { RESEND_ONBOARDING_SENDER, sendFrozenWithResend, sendWithResend } from "./tools/email/resend.js";
 import { searchWebPage } from "./tools/webSearch.js";
-import { createMonitoringCycleSnapshot, finalizeStatusOnlyMonitoringCycle, runBatchMonitoringCycle, type BatchMonitoringDependencies } from "./services/monitor.js";
+import { createMonitoringCycleSnapshot, finalizeStatusOnlyMonitoringCycle, recoverScheduledBatchDelivery, runBatchMonitoringCycle, type BatchMonitoringDependencies } from "./services/monitor.js";
 import { createDailyEmailContext, type DailyDeliveryDependencies } from "./services/notificationOrchestrator.js";
 import { collectRss } from "./services/rssDiscovery.js";
 import { RSS_FEEDS } from "./config/rssSources.js";
@@ -86,6 +87,7 @@ function feedbackConfiguration(env:BatchRuntimeEnvironment) {
 }
 
 export interface ScheduledCycleSummary {
+  dailyAdmission?: "admitted" | "duplicate_recovery" | "held_before_freeze";
   batch?: BatchCycleMetrics;
   rss?: RssCycleMetrics;
   threads?: ThreadsCycleMetrics;
@@ -576,6 +578,7 @@ export async function runScheduledMonitoring(
   env: BatchRuntimeEnvironment,
   dependencies: ScheduledMonitoringDependencies = {},
 ): Promise<MonitoringCycleResult> {
+  let dailyAdmission: ScheduledCycleSummary["dailyAdmission"];
   const runCycle = dependencies.runCycle ?? (async () => {
     const cycleStartedAtMonotonic = performance.now();
     const context = createDailyEmailContext();
@@ -590,12 +593,6 @@ export async function runScheduledMonitoring(
     const feedback = feedbackConfiguration(env);
     const feedbackStore = feedback && env.DB ? new D1EmailFeedbackStore(env.DB) : undefined;
     const gatewayFeedback = feedback && !env.DB ? dependencies.persistence?.feedbackStore : undefined;
-    if (feedbackStore || gatewayFeedback) {
-      try {
-        if (feedbackStore) await feedbackStore.pruneExpired(startedAt.toISOString());
-        else await gatewayFeedback?.pruneExpired();
-      } catch { /* bounded feedback cleanup never changes delivery authority */ }
-    }
     const loadPreferenceProfile = feedbackStore
       ? async () => calculateFeedbackPreferenceProfile(await feedbackStore.loadPreferenceObservations(scheduledAt.toISOString()))
       : gatewayFeedback && (() => gatewayFeedback.getPreferenceProfile(scheduledAt.toISOString()));
@@ -609,6 +606,22 @@ export async function runScheduledMonitoring(
       ...(feedback?{feedback}:{}),
       ...(loadPreferenceProfile ? {loadPreferenceProfile} : {}),
     };
+    // The Node runner already acquires this same key through its gateway before entering here.
+    // Native scheduled execution must acquire it directly before any fresh cycle work.
+    if (env.DB) {
+      if (!await acquireScheduledDay(env.DB, identity.logicalDate)) {
+        const recovered = await recoverScheduledBatchDelivery(dailyDelivery);
+        dailyAdmission = recovered.delivery ? "duplicate_recovery" : "held_before_freeze";
+        return recovered;
+      }
+      dailyAdmission = "admitted";
+    }
+    if (feedbackStore || gatewayFeedback) {
+      try {
+        if (feedbackStore) await feedbackStore.pruneExpired(startedAt.toISOString());
+        else await gatewayFeedback?.pruneExpired();
+      } catch { /* bounded feedback cleanup never changes delivery authority */ }
+    }
     const cycleId = dependencies.cycleId ?? crypto.randomUUID();
     let cycleCreated = false;
     let latestSnapshot: CycleSnapshotV1 | undefined;
@@ -668,7 +681,10 @@ export async function runScheduledMonitoring(
     }
   });
   const result = await runCycle();
-  (dependencies.logInfo ?? ((summary) => console.info(summary)))(createScheduledCycleSummary(result, env));
+  (dependencies.logInfo ?? ((summary) => console.info(summary)))({
+    ...createScheduledCycleSummary(result, env),
+    ...(dailyAdmission && { dailyAdmission }),
+  });
   return result;
 }
 
