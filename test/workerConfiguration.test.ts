@@ -268,7 +268,8 @@ test("default scheduled Worker uses batch entry with no X tables and HTTP method
       return new Response(`<rss version="2.0"><channel><title>Empty</title></channel></rss>`, { headers: { "content-type": "application/rss+xml" } });
     };
     console.info = value => { if (value?.event === "scheduled_monitoring_cycle_completed") summaries.push(value); };
-    const result = await runScheduledMonitoring(env, { scheduledAt: new Date("2026-11-04T08:00:00.000Z"), startedAt: new Date("2026-11-04T08:00:00.100Z") });
+    const scheduledAt = new Date();
+    const result = await runScheduledMonitoring(env, { scheduledAt, startedAt: scheduledAt });
     assert.equal(result.batch?.status, "empty");
     assert.equal(result.analysesAttempted, 0);
     assert.equal(providerUrls.length, 15);

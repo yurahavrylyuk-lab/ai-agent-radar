@@ -16,6 +16,14 @@ function environment(DB: SqliteD1): RadarWorkerEnv {
   };
 }
 
+function pinFixtureClock(t: TestContext, timestamp: string): void {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(timestamp) });
+  const prepare = SqliteD1.prototype.prepare;
+  t.mock.method(SqliteD1.prototype, "prepare", function (this: SqliteD1, sql: string) {
+    return prepare.call(this, sql.replaceAll("'now'", `'${new Date().toISOString()}'`));
+  });
+}
+
 function fixtureProviders(t: TestContext, loseResponse = false) {
   const counts = { brave: 0, rss: 0, gemini: 0, resend: 0 };
   const accepted = new Map<string, string>();
@@ -54,7 +62,8 @@ function fixtureProviders(t: TestContext, loseResponse = false) {
 test("competing same-day scheduled invocations share one durable claim; restart recovers frozen bytes", async t => {
   const { d1, sqlite } = await createProductionEmailDeliveryDatabase();
   const providers = fixtureProviders(t, true);
-  const scheduledAt = new Date();
+  pinFixtureClock(t, "2026-11-25T23:59:00.000Z");
+  const scheduledAt = new Date("2026-11-25T08:00:00.000Z");
   const summaries: ScheduledCycleSummary[] = [];
   const deps = { scheduledAt, logInfo: (summary: ScheduledCycleSummary) => summaries.push(summary) };
   try {
@@ -65,6 +74,7 @@ test("competing same-day scheduled invocations share one durable claim; restart 
     assert.deepEqual(sqlite.prepare("SELECT state, mode FROM email_deliveries").all(), [{ state: "ambiguous", mode: "normal" }]);
     // A fresh store represents a restarted Worker; persisted authority remains in D1.
     const restarted = new SqliteD1(sqlite);
+    t.mock.timers.setTime(new Date("2026-11-26T00:01:00.000Z").getTime());
     assert.equal((await runScheduledMonitoring(environment(restarted), deps)).delivery?.emailOutcome, "accepted");
     assert.equal((await runScheduledMonitoring(environment(restarted), deps)).delivery?.emailAttempts, 0);
     assert.deepEqual(providers.counts, { brave: 10, rss: 4, gemini: 1, resend: 2 });
@@ -78,6 +88,7 @@ test("competing same-day scheduled invocations share one durable claim; restart 
 
 test("lost admission acknowledgement fails closed and UTC-day keys remain distinct", async t => {
   const { d1, sqlite } = await createProductionEmailDeliveryDatabase();
+  pinFixtureClock(t, "2026-11-25T23:59:59.999Z");
   const providers = fixtureProviders(t);
   const summaries: ScheduledCycleSummary[] = [];
   const run = (store: SqliteD1, date: string) => runScheduledMonitoring(environment(store), {
@@ -85,6 +96,7 @@ test("lost admission acknowledgement fails closed and UTC-day keys remain distin
   });
   try {
     for (const date of ["2026-11-25T23:59:59.999Z", "2026-11-26T00:00:00.000Z"]) {
+      t.mock.timers.setTime(new Date(date).getTime());
       d1.inject({ pattern: /INSERT INTO controlled_execution_locks/, phase: "after" });
       await assert.rejects(run(d1, date));
       const restarted = new SqliteD1(sqlite);
@@ -97,5 +109,25 @@ test("lost admission acknowledgement fails closed and UTC-day keys remain distin
     assert.deepEqual(summaries.map(summary => summary.dailyAdmission), ["held_before_freeze", "held_before_freeze"]);
     assert.deepEqual(providers.counts, { brave: 0, rss: 0, gemini: 0, resend: 0 });
     assert.equal(sqlite.prepare("SELECT count(*) AS count FROM email_deliveries").get()!.count, 0);
+  } finally { sqlite.close(); }
+});
+
+test("stale and future scheduled dates without frozen authority initiate no fresh work", async t => {
+  const { d1, sqlite } = await createProductionEmailDeliveryDatabase();
+  // Deliberately use a database clock different from the Worker clock.
+  pinFixtureClock(t, "2026-11-25T12:00:00.000Z");
+  const originalPrepare = d1.prepare.bind(d1);
+  d1.prepare = (sql: string) => originalPrepare(sql.replaceAll("'now'", "'2026-11-26T12:00:00.000Z'"));
+  const providers = fixtureProviders(t);
+  const summaries: ScheduledCycleSummary[] = [];
+  try {
+    for (const scheduledAt of [new Date("2026-11-25T08:00:00.000Z"), new Date("2026-11-27T08:00:00.000Z")]) {
+      await runScheduledMonitoring(environment(d1), { scheduledAt, logInfo: summary => summaries.push(summary) });
+    }
+    assert.deepEqual(providers.counts, { brave: 0, rss: 0, gemini: 0, resend: 0 });
+    for (const table of ["controlled_execution_locks", "monitoring_cycles", "email_deliveries"]) {
+      assert.equal(sqlite.prepare(`SELECT count(*) AS count FROM ${table}`).get()!.count, 0);
+    }
+    assert.deepEqual(summaries.map(summary => summary.dailyAdmission), ["held_before_freeze", "held_before_freeze"]);
   } finally { sqlite.close(); }
 });

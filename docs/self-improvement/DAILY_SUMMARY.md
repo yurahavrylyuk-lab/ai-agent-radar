@@ -1,5 +1,11 @@
 # Daily Self-Improvement Summary
 
+## Builder — PR #42 UTC admission correction
+
+- Corrected the independently identified P1 on the existing daily-admission branch at `85247066829829ba2197c16e13bfe9edf377fad4`. Native D1 now requires the scheduled logical date to equal `date('now')` within the same atomic insert, matching the existing Gateway date guard. A stale/future date has no fresh admission authority. Existing recovery-only and delivery ledger behavior remains intact, including recovery across midnight.
+- RED reproduced provider calls for out-of-date events (10 Brave, 4 RSS, 2 synthetic email requests). GREEN: all 40 focused tests passed, including no provider requests, locks, telemetry cycles or email delivery rows for stale/future events with differing Worker and database clocks. The lost acknowledgement, adjacent UTC-day, contention and restart tests retain their assertions; frozen recovery after midnight reuses the exact bytes/key.
+- Local full suite 901/901, Workerd fixtures 8/8 (native D1 current-day contention, restart, stale/future rejection), build, Worker typecheck and whitespace checks passed. The atomic admission remains one D1 call. No migration, provider eligibility or production configuration change. Publication is authorized only to the existing draft PR; merge and production release remain separate.
+
 ## Builder — Atomic scheduled UTC-day admission isolation
 
 - Human-authorized local implementation on `codex/daily-admission-isolation` from remotely verified main `a264ed7408e4602ab33719babac4586f191eaee8`. Reuses the December 2 minimal Worker admission algorithm and existing migration 0002 lock table. The original Stage 2D and feedback-preparation working tree was preserved.

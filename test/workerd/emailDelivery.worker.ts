@@ -178,10 +178,13 @@ export default {
     const target = url.searchParams.get("target") ?? "";
     const ledger = new D1EmailDeliveryLedger(env.DB);
     if (url.pathname === "/daily-admission") {
-      const results = await Promise.all(Array.from({ length: 8 }, () => acquireScheduledDay(env.DB, date)));
+      const logicalDate = date === "current"
+        ? (await env.DB.prepare("SELECT date('now') AS date").first<{ date: string }>())!.date
+        : date;
+      const results = await Promise.all(Array.from({ length: 8 }, () => acquireScheduledDay(env.DB, logicalDate)));
       const rows = await env.DB.prepare("SELECT count(*) AS count FROM controlled_execution_locks WHERE name=?1")
-        .bind(`github-batch:admit:${date}`).first<{ count: number }>();
-      return Response.json({ admitted: results.filter(Boolean).length, rows: rows?.count });
+        .bind(`github-batch:admit:${logicalDate}`).first<{ count: number }>();
+      return Response.json({ logicalDate, admitted: results.filter(Boolean).length, rows: rows?.count });
     }
     if (url.pathname === "/read") return Response.json(summary(await ledger.read(key(date))));
     if (url.pathname === "/notifications") {
