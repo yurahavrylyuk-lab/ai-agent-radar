@@ -45,3 +45,28 @@ test("scheduled summary independently allowlists bounded latency evidence", () =
   const serialized = JSON.stringify(createScheduledCycleSummary(result(poisoned), env()));
   assert.doesNotMatch(serialized, /PRIVATE_PROVIDER_TEXT/);
 });
+
+test("scheduled summary exposes only closed Gemini response diagnostics", () => {
+  const value = batch();
+  const responseDiagnostics = {
+    httpStatus: 400, providerErrorCategory: "INVALID_ARGUMENT", apiVersion: "v1beta", model: "gemini-3.8-flash",
+    responseParsing: "parsed", usageAvailable: false,
+  } as const;
+  const timing = value.latency!.attemptTimings[0]!;
+  timing.responseDiagnostics = responseDiagnostics;
+  assert.deepEqual(createScheduledCycleSummary(result(value), env()).batch?.latency?.attemptTimings[0]?.responseDiagnostics,
+    responseDiagnostics);
+  for (const untrusted of [
+    { ...responseDiagnostics, providerErrorCategory: "PRIVATE_TEXT" },
+    { ...responseDiagnostics, apiVersion: "PRIVATE_TEXT" },
+    { ...responseDiagnostics, model: "PRIVATE_TEXT" },
+    { ...responseDiagnostics, responseParsing: "PRIVATE_TEXT" },
+    { ...responseDiagnostics, usageAvailable: "PRIVATE_TEXT" },
+    { ...responseDiagnostics, httpStatus: 900 },
+    { ...responseDiagnostics, message: "PRIVATE_TEXT" },
+  ]) {
+    Object.assign(timing, { responseDiagnostics: untrusted });
+    const sanitized = createScheduledCycleSummary(result(value), env()).batch?.latency?.attemptTimings[0];
+    assert.deepEqual(sanitized, { ordinal: 1, requestStartedAt: timing.requestStartedAt, elapsedMs: timing.elapsedMs });
+  }
+});

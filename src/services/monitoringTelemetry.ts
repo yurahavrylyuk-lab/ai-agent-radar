@@ -1,4 +1,4 @@
-import type { ApprovedGeminiModel } from "../config/geminiModels.js";
+import { isApprovedGeminiModel, type ApprovedGeminiModel } from "../config/geminiModels.js";
 import { rssStructuralSubreasons, type BraveDiscoverySourceHealth, type DeliveryLedgerObservation, type DiscoverySourceSuccessCounts, type GeminiFailureClass, type RssCycleMetrics, type RssDiscoverySourceHealth, type RssStructuralSubreason, type ThreadsCycleMetrics } from "../types/index.js";
 import type { GeminiAmbiguityReason, GeminiUsageReservation, GeminiUsageSettlement } from "./geminiUsageTracker.js";
 
@@ -22,10 +22,26 @@ export interface CycleDeliverySnapshot {
   finalizationReached: boolean;
   deliveryLedger?: DeliveryLedgerObservation;
 }
+const geminiErrorCategories = [
+  "INVALID_ARGUMENT", "FAILED_PRECONDITION", "UNAUTHENTICATED", "PERMISSION_DENIED", "NOT_FOUND",
+  "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED",
+] as const;
+const geminiResponseParsing = ["not_parsed", "read_failed", "body_limit", "invalid", "parsed"] as const;
+
+export interface GeminiResponseDiagnostics {
+  httpStatus: number | null;
+  providerErrorCategory: typeof geminiErrorCategories[number] | null;
+  apiVersion: "v1beta";
+  model: ApprovedGeminiModel;
+  responseParsing: typeof geminiResponseParsing[number];
+  usageAvailable: boolean;
+}
+
 export interface GeminiAttemptTiming {
   ordinal: 1 | 2 | 3;
   requestStartedAt: string | null;
   elapsedMs: number | null;
+  responseDiagnostics?: GeminiResponseDiagnostics;
 }
 export interface CycleLatencyV1 {
   version: 1;
@@ -186,6 +202,19 @@ function validDelivery(value: unknown): value is CycleDeliverySnapshot {
     (!Object.hasOwn(value, "deliveryLedger") || (() => { try { validateDeliveryLedgerObservation(value.deliveryLedger); return true; } catch { return false; } })());
 }
 
+export function geminiErrorCategory(value: unknown): GeminiResponseDiagnostics["providerErrorCategory"] {
+  return member(value, geminiErrorCategories) ? value : null;
+}
+
+export function projectGeminiResponseDiagnostics(value: unknown): GeminiResponseDiagnostics | undefined {
+  if (!isObject(value) || !exactKeys(value, ["httpStatus", "providerErrorCategory", "apiVersion", "model", "responseParsing", "usageAvailable"])) return undefined;
+  const { httpStatus, providerErrorCategory, apiVersion, model, responseParsing, usageAvailable } = value;
+  if (!(httpStatus === null || (typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599)) ||
+    !(providerErrorCategory === null || member(providerErrorCategory, geminiErrorCategories)) || apiVersion !== "v1beta" ||
+    !isApprovedGeminiModel(model) || !member(responseParsing, geminiResponseParsing) || typeof usageAvailable !== "boolean") return undefined;
+  return { httpStatus, providerErrorCategory, apiVersion, model, responseParsing, usageAvailable };
+}
+
 function validLatency(value: unknown): value is CycleLatencyV1 {
   if (!isObject(value) || !exactKeys(value, ["version", "preFilterInputCount", "selectedCount", "selectorExcluded", "byteExcluded", "submittedCount", "promptBytes", "snippetBytesLimit", "thinkingMode", "executionMode", "attemptTimings"]) ||
     value.version !== 1 || !count(value.preFilterInputCount, 50, true) || !count(value.selectedCount, 24, true) ||
@@ -195,7 +224,10 @@ function validLatency(value: unknown): value is CycleLatencyV1 {
     !(value.executionMode === null || value.executionMode === "synchronous") || !Array.isArray(value.attemptTimings) || value.attemptTimings.length > 3) return false;
   let priorOrdinal = 0;
   for (const timing of value.attemptTimings) {
-    if (!isObject(timing) || !exactKeys(timing, ["ordinal", "requestStartedAt", "elapsedMs"]) ||
+    if (!isObject(timing)) return false;
+    const hasDiagnostics = Object.hasOwn(timing, "responseDiagnostics");
+    if (!exactKeys(timing, hasDiagnostics ? ["ordinal", "requestStartedAt", "elapsedMs", "responseDiagnostics"] : ["ordinal", "requestStartedAt", "elapsedMs"]) ||
+      (hasDiagnostics && !projectGeminiResponseDiagnostics(timing.responseDiagnostics)) ||
       ![1, 2, 3].includes(timing.ordinal as number) || (timing.ordinal as number) <= priorOrdinal ||
       !(timing.requestStartedAt === null || (typeof timing.requestStartedAt === "string" && validUtcInstant(timing.requestStartedAt))) ||
       !count(timing.elapsedMs, 180_000, true)) return false;

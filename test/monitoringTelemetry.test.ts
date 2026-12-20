@@ -234,14 +234,34 @@ test("maximum structural RSS diagnostics remain inside unchanged diagnostic and 
   assert.ok(encoder.encode(serialized).byteLength <= 8192);
 });
 
+test("Gemini response diagnostics round-trip and reject raw provider data", () => {
+  const responseDiagnostics = { httpStatus: 503, providerErrorCategory: "UNAVAILABLE", apiVersion: "v1beta",
+    model: "gemini-3.8-flash", responseParsing: "parsed", usageAvailable: false } as const;
+  const extended = { ...snapshot, latency: { ...latency, attemptTimings: latency.attemptTimings.map(timing => ({ ...timing, responseDiagnostics })) } };
+  assert.deepEqual(parseCycleSnapshot(serializeCycleSnapshot(extended)), extended);
+  for (const poisoned of [
+    { ...responseDiagnostics, providerErrorCategory: "PRIVATE_PROVIDER_TEXT" },
+    { ...responseDiagnostics, message: "PRIVATE_PROVIDER_TEXT" },
+    { ...responseDiagnostics, prompt: "PRIVATE_PROMPT" },
+    { ...responseDiagnostics, body: "PRIVATE_RESPONSE" },
+    { ...responseDiagnostics, apiKey: "PRIVATE_KEY" },
+  ]) {
+    assert.throws(() => validateCycleSnapshot({ ...snapshot, latency: { ...latency,
+      attemptTimings: [{ ...latency.attemptTimings[0], responseDiagnostics: poisoned }] } }), /snapshot/i);
+  }
+});
+
 test("maximum current snapshot shape remains below the unchanged total byte cap", () => {
   const deliveryLedger = { version: 1 as const, key: "daily-digest/2026-11-04" as const, action: "recovery" as const,
     state: "ambiguous" as const, reason: "provider_ambiguous" as const, knownDispatchCount: 1, uncertainSlotCount: 1,
     reconciliation: "pending" as const, replayEvidence: "same_key_requested" as const };
   const maximumShape = {
     ...snapshot,
-    latency: { ...latency, attemptTimings: [...latency.attemptTimings,
-      { ordinal: 3 as const, requestStartedAt: "2026-10-22T08:00:03.125Z", elapsedMs: 75_000 }] },
+    latency: { ...latency, attemptTimings: [1, 2, 3].map(ordinal => ({
+      ordinal: ordinal as 1 | 2 | 3, requestStartedAt: "2026-10-22T08:00:03.125Z", elapsedMs: 180_000,
+      responseDiagnostics: { httpStatus: 429, providerErrorCategory: "RESOURCE_EXHAUSTED" as const, model: "gemini-3.5-flash-lite" as const,
+        apiVersion: "v1beta" as const, responseParsing: "read_failed" as const, usageAvailable: false },
+    })) },
     analyzerFailover,
     threads: { ...threads, outcomes: [...threads.outcomes,
       { queryId: "codex" as const, reason: "http" as const, httpStatus: 503, elapsedMs: 3000,

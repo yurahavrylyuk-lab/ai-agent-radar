@@ -13,7 +13,7 @@ import type { NotificationHistory } from "./services/notificationHistoryCore.js"
 import type { BraveUsageStore } from "./services/usageTracker.js";
 import type { GeminiUsageStore } from "./services/geminiUsageTracker.js";
 import type { FailoverDependencies } from "./services/batchAnalyzerFailover.js";
-import { attachRssDiagnostics, isTotalDiscoveryOutage, validateAnalyzerFailoverObservation, validateDeliveryLedgerObservation, validateThreadsCycleMetrics, type AnalyzerFailoverObservation, type CycleLatencyV1, type CycleSnapshotV1, type GeminiAttemptTiming, type MonitoringTelemetry } from "./services/monitoringTelemetry.js";
+import { attachRssDiagnostics, isTotalDiscoveryOutage, projectGeminiResponseDiagnostics, validateAnalyzerFailoverObservation, validateDeliveryLedgerObservation, validateThreadsCycleMetrics, type AnalyzerFailoverObservation, type CycleLatencyV1, type CycleSnapshotV1, type GeminiAttemptTiming, type MonitoringTelemetry } from "./services/monitoringTelemetry.js";
 import { inspectGeminiAvailability } from "./services/geminiUsageGuard.js";
 import { analyzeBatch, BatchAnalysisError } from "./services/analysisAgent.js";
 import { analyzeBatchWithFailover } from "./services/batchAnalyzerFailover.js";
@@ -276,7 +276,9 @@ function summarizeBatch(batch: BatchCycleMetrics, env: BatchRuntimeEnvironment):
       const ordinal = timing?.ordinal === 1 || timing?.ordinal === 2 || timing?.ordinal === 3 ? timing.ordinal : undefined;
       if (ordinal === undefined) return [];
       const requestStartedAt = timing.requestStartedAt === null ? null : safeUtcInstant(timing.requestStartedAt);
-      return [{ ordinal, requestStartedAt, elapsedMs: nullableCount(timing.elapsedMs, 180_000) }];
+      const responseDiagnostics = projectGeminiResponseDiagnostics(timing.responseDiagnostics);
+      return [{ ordinal, requestStartedAt, elapsedMs: nullableCount(timing.elapsedMs, 180_000),
+        ...(responseDiagnostics === undefined ? {} : { responseDiagnostics }) }];
     });
     return {
       version: 1,

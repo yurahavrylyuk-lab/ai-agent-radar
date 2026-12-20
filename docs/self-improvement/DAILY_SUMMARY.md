@@ -1,5 +1,12 @@
 # Daily Self-Improvement Summary
 
+## Builder — Bounded Gemini response diagnostics
+
+- Implemented on `codex/gemini-error-diagnostics` from verified main `16083a55b66237101e23f47ae561bfa528cce890`. Existing per-attempt cycle telemetry now carries HTTP status, allowlisted provider error category, API version, approved model, response parsing state and validated usage availability. The existing snapshot byte cap and maximum of three attempt timings remain in force.
+- Reused PR #41's bounded reader and retained its cancellation, 256 KiB success/16 KiB error limits and existing deadlines. Overflow gets a typed diagnostic. Diagnostics do not drive accounting, retries or failover. Provider prose, status text, prompts, response bodies and credentials do not enter the diagnostics or Gemini transport/HTTP errors.
+- Local full suite 906/906, all eight Workerd fixtures, build, Worker typecheck and whitespace checks passed. Coverage includes 400, reviewed and ambiguous 429, 503 with and without recognized category, malformed and oversized responses, redaction, and native D1 snapshot readback across restart.
+- Historical snapshots remain readable by the updated parser. The previous strict parser rejects new timing entries, so deployment or rollback involving older telemetry readers must account for the expanded shape. No migration, live provider call, production D1 operation or deployment occurred. Row 87 remains untouched. Draft publication is authorized for review.
+
 ## Builder — PR #42 UTC admission correction
 
 - Corrected the independently identified P1 on the existing daily-admission branch at `85247066829829ba2197c16e13bfe9edf377fad4`. Native D1 now requires the scheduled logical date to equal `date('now')` within the same atomic insert, matching the existing Gateway date guard. A stale/future date has no fresh admission authority. Existing recovery-only and delivery ledger behavior remains intact, including recovery across midnight.
