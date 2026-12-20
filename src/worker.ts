@@ -13,6 +13,7 @@ import type { NotificationHistory } from "./services/notificationHistoryCore.js"
 import type { BraveUsageStore } from "./services/usageTracker.js";
 import type { GeminiUsageStore } from "./services/geminiUsageTracker.js";
 import type { FailoverDependencies } from "./services/batchAnalyzerFailover.js";
+import { projectGeminiResponseDiagnostics } from "./services/geminiResponseDiagnostics.js";
 import { attachRssDiagnostics, isTotalDiscoveryOutage, validateAnalyzerFailoverObservation, validateDeliveryLedgerObservation, validateThreadsCycleMetrics, type AnalyzerFailoverObservation, type CycleLatencyV1, type CycleSnapshotV1, type GeminiAttemptTiming, type MonitoringTelemetry } from "./services/monitoringTelemetry.js";
 import { inspectGeminiAvailability } from "./services/geminiUsageGuard.js";
 import { analyzeBatch, BatchAnalysisError } from "./services/analysisAgent.js";
@@ -260,6 +261,11 @@ function summarizeBatch(batch: BatchCycleMetrics, env: BatchRuntimeEnvironment):
     return ordinal === undefined || accountingOutcome === undefined ? [] : [{ ordinal, accountingOutcome,
       elapsedMs: boundedCount(attempt.elapsedMs, 90_000), ...(providerClass === undefined ? {} : { providerFailureClass: providerClass }) }];
   });
+  const geminiResponseDiagnostics = (Array.isArray(batch.geminiResponseDiagnostics) ? batch.geminiResponseDiagnostics : [])
+    .slice(0, 3).flatMap(entry => {
+      const diagnostics = projectGeminiResponseDiagnostics(entry);
+      return diagnostics === undefined ? [] : [diagnostics];
+    });
   const latency: CycleLatencyV1 | undefined = (() => {
     const value = batch.latency;
     if (!value || value.version !== 1) return undefined;
@@ -319,6 +325,7 @@ function summarizeBatch(batch: BatchCycleMetrics, env: BatchRuntimeEnvironment):
     retryAttempted: batch.retryAttempted === true,
     retrySkipReason: allowedString(batch.retrySkipReason, ["none", "not_eligible", "accounting", "admission", "budget", "exhausted"] as const) ?? "not_eligible",
     ...(latency === undefined ? {} : { latency }),
+    ...(geminiResponseDiagnostics.length === 0 ? {} : { geminiResponseDiagnostics }),
     ...(analyzerFailover===undefined?{}:{analyzerFailover:{...analyzerFailover,usage:analyzerFailover.usage?{...analyzerFailover.usage}:null}}),
   };
 }

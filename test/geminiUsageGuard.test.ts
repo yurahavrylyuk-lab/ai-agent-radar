@@ -83,16 +83,30 @@ const modelQuota = (details: unknown[], message = "Quota exhausted") => jsonResp
 const requestedModel = (init?: RequestInit) => JSON.parse(String(init?.body)).model as ApprovedGeminiModel;
 
 test("batch policy retries only reviewed confirmed-zero provider outcomes", async (t) => {
+  const privateText = "PRIVATE_PROVIDER_MESSAGE_OR_CREDENTIAL";
   const cases = [
-    { name: "success", response: () => jsonResponse(successfulBody), status: "exact", settlements: 1 },
-    { name: "verified 503", response: unavailable, status: "confirmed_zero", settlements: 3, attempts: 3, error: /HTTP 503/, providerFailureClass: "unavailable_503" },
-    { name: "verified 503 without provider status", response: () => jsonResponse({ error: { message: "Unavailable" } }, 503, "Service Unavailable"), status: "confirmed_zero", settlements: 3, attempts: 3, error: /HTTP 503/, providerFailureClass: "unavailable_503" },
-    { name: "model-specific 429", response: () => modelQuota([quotaFailure(quotaViolation("gemini-3.8-flash"))]), status: "confirmed_zero", settlements: 1, attempts: 1, error: /HTTP 429/, providerFailureClass: "resource_exhausted_429" },
-    { name: "ambiguous 429", response: () => modelQuota([]), status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0, error: /unconfirmed usage/ },
-    { name: "synchronous transport throw", response: (): Response => { throw new Error("network unavailable"); }, status: "transport_ambiguous", reason: "network_error", settlements: 0, error: /network unavailable/ },
-    { name: "invalid provider JSON", response: () => new Response("not-json"), status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0, error: /not valid JSON/ },
-    { name: "missing usage", response: () => jsonResponse({ output_text: "[]" }), status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0, error: /valid token usage/ },
-    { name: "settlement failure", response: () => jsonResponse(successfulBody), status: "transport_ambiguous", reason: "settlement_uncertain", settlements: 0, error: /could not be recorded safely/, failSettlement: true },
+    { name: "success", response: () => jsonResponse(successfulBody), status: "exact", settlements: 1, httpStatus: 200, usageAvailable: true },
+    { name: "HTTP 400", response: () => jsonResponse({ error: { status: "INVALID_ARGUMENT", message: privateText, details: [{ prompt: privateText }] } }, 400, privateText),
+      status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0, error: /HTTP 400/, httpStatus: 400, providerCategory: "INVALID_ARGUMENT" },
+    { name: "verified 503", response: unavailable, status: "confirmed_zero", settlements: 3, attempts: 3, error: /HTTP 503/, providerFailureClass: "unavailable_503", httpStatus: 503, providerCategory: "UNAVAILABLE" },
+    { name: "verified 503 without provider status", response: () => jsonResponse({ error: { message: privateText } }, 503, privateText),
+      status: "confirmed_zero", settlements: 3, attempts: 3, error: /HTTP 503/, providerFailureClass: "unavailable_503", httpStatus: 503 },
+    { name: "model-specific 429", response: () => modelQuota([quotaFailure(quotaViolation("gemini-3.8-flash"))], privateText),
+      status: "confirmed_zero", settlements: 1, attempts: 1, error: /HTTP 429/, providerFailureClass: "resource_exhausted_429", httpStatus: 429, providerCategory: "RESOURCE_EXHAUSTED" },
+    { name: "ambiguous 429", response: () => modelQuota([]), status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0,
+      error: /unconfirmed usage/, httpStatus: 429, providerCategory: "RESOURCE_EXHAUSTED" },
+    { name: "untrusted category", response: () => jsonResponse({ error: { status: privateText, message: privateText } }, 503),
+      status: "transport_ambiguous", reason: "response_usage_unavailable", settlements: 0, error: /unconfirmed usage/, httpStatus: 503 },
+    { name: "synchronous transport throw", response: (): Response => { throw new Error(privateText); }, status: "transport_ambiguous", reason: "network_error",
+      settlements: 0, error: /before a response/, httpStatus: null, responseParsing: "not_parsed" },
+    { name: "invalid success JSON", response: () => new Response(privateText), status: "transport_ambiguous", reason: "response_usage_unavailable",
+      settlements: 0, error: /not valid JSON/, httpStatus: 200, responseParsing: "invalid" },
+    { name: "malformed bounded 503 follows existing absent-status policy", response: () => new Response(privateText, { status: 503 }),
+      status: "confirmed_zero", settlements: 3, attempts: 3, error: /HTTP 503/, providerFailureClass: "unavailable_503", httpStatus: 503, responseParsing: "invalid" },
+    { name: "missing usage", response: () => jsonResponse({ output_text: privateText }), status: "transport_ambiguous", reason: "response_usage_unavailable",
+      settlements: 0, error: /valid token usage/, httpStatus: 200 },
+    { name: "settlement failure", response: () => jsonResponse(successfulBody), status: "transport_ambiguous", reason: "settlement_uncertain",
+      settlements: 0, error: /could not be recorded safely/, failSettlement: true, httpStatus: 200, usageAvailable: true },
   ];
   for (const item of cases) await t.test(item.name, async () => {
     const tracker = new MemoryTracker({ records: [], usageUnknown: false }, item.failSettlement);
@@ -105,7 +119,9 @@ test("batch policy retries only reviewed confirmed-zero provider outcomes", asyn
     const result = geminiBatch.generateBatchWithGemini("batch input", dependencies);
     assert.equal(context.batchStarted, true, "invocation must be consumed before any await");
     if (item.error) await assert.rejects(result, (error: unknown) => {
-      assert.match(error instanceof Error ? error.message : "", item.error!);
+      assert.ok(error instanceof Error);
+      assert.match(error.message, item.error!);
+      assert.doesNotMatch(error.message, /PRIVATE_PROVIDER_MESSAGE_OR_CREDENTIAL/);
       assert.equal((error as { providerFailureClass?: string }).providerFailureClass, item.providerFailureClass);
       return true;
     });
@@ -120,6 +136,12 @@ test("batch policy retries only reviewed confirmed-zero provider outcomes", asyn
     const attempts = item.attempts ?? 1;
     assert.deepEqual(models, Array.from({ length: attempts }, () => "gemini-3.8-flash"));
     assert.deepEqual([context.reservationAttempts, context.reservations, context.providerDispatches], [attempts, attempts, attempts]);
+    assert.deepEqual(context.responseDiagnostics, Array.from({ length: attempts }, (_, index) => ({
+      ordinal: index + 1,
+      httpStatus: item.httpStatus, providerErrorCategory: item.providerCategory ?? null, apiVersion: "v1beta", model: "gemini-3.8-flash",
+      responseParsing: item.responseParsing ?? "parsed", usageAvailable: item.usageAvailable ?? false,
+    })));
+    assert.doesNotMatch(JSON.stringify(context.responseDiagnostics), /PRIVATE_PROVIDER_MESSAGE_OR_CREDENTIAL|batch input|test-key/);
     assert.equal(context.providerAttempts, attempts);
     assert.equal(context.fallbacks, 0);
     assert.equal(context.analysesUsingFallbackModel, 0);
@@ -668,7 +690,7 @@ test("the production request ceiling interrupts fallback before a sixth attempt"
 
 test("transport ambiguity preserves exact-model reservation and blocks later requests", async () => {
   const tracker = new MemoryTracker({ records: [], usageUnknown: false });
-  await assert.rejects(generateWithGemini("test", { usageTracker: tracker, fetchImplementation: (async () => { throw new Error("network unavailable"); }) as typeof fetch }), /network unavailable/);
+  await assert.rejects(generateWithGemini("test", { usageTracker: tracker, fetchImplementation: (async () => { throw new Error("network unavailable"); }) as typeof fetch }), /before a response was received/);
   assert.equal(tracker.recordCalls, 1);
   assert.equal(tracker.data.records[0]?.model, "gemini-3.8-flash");
   assert.equal(tracker.data.usageUnknown, false);
@@ -768,6 +790,10 @@ for (const status of [200, 503]) {
     }), status === 200 ? /not valid JSON/ : /could not be read safely/);
     assert.equal(cancelled, true);
     assert.equal(context.providerDispatches, 1);
+    assert.deepEqual(context.responseDiagnostics[0], {
+      ordinal: 1, httpStatus: status, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
+      responseParsing: "body_limit", usageAvailable: false,
+    });
     assert.equal(tracker.settlementCalls, 0);
     assert.equal(tracker.data.records[0]?.accountingStatus, "transport_ambiguous");
     assert.equal(tracker.data.records[0]?.ambiguityReason, "response_usage_unavailable");

@@ -81,6 +81,14 @@ test("competing same-day scheduled invocations share one durable claim; restart 
     assert.equal(providers.accepted.size, 1);
     assert.deepEqual(sqlite.prepare("SELECT request_count, total_tokens FROM gemini_usage WHERE accounting_status='exact'").all(),
       [{ request_count: 1, total_tokens: 13 }]);
+    const admitted = summaries.find(summary => summary.dailyAdmission === "admitted");
+    assert.deepEqual(admitted?.batch?.geminiResponseDiagnostics, [{
+      ordinal: 1, httpStatus: 200, providerErrorCategory: null, apiVersion: "v1beta", model: "gemini-3.8-flash",
+      responseParsing: "parsed", usageAvailable: true,
+    }]);
+    const stored = sqlite.prepare("SELECT snapshot_json FROM monitoring_cycles").get() as { snapshot_json: string };
+    assert.deepEqual(JSON.parse(stored.snapshot_json).latency.attemptTimings, admitted?.batch?.latency?.attemptTimings);
+    assert.doesNotMatch(stored.snapshot_json, /geminiResponseDiagnostics|responseDiagnostics|responseParsing/);
     assert.deepEqual(summaries.map(summary => summary.dailyAdmission).sort(),
       ["admitted", "duplicate_recovery", "duplicate_recovery", "held_before_freeze"]);
   } finally { sqlite.close(); }

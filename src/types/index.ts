@@ -1,4 +1,5 @@
 import type { GeminiBlockedReason, GeminiTimeoutAccountingDiagnostic } from "../services/geminiUsageGuard.js";
+import type { GeminiResponseDiagnostics } from "../services/geminiResponseDiagnostics.js";
 import type { AnalyzerFailoverObservation, CycleLatencyV1 } from "../services/monitoringTelemetry.js";
 
 export interface SearchResult {
@@ -394,6 +395,7 @@ export interface BatchCycleMetrics {
   retryAttempted?: boolean;
   retrySkipReason?: GeminiBatchRetrySkipReason;
   latency?: CycleLatencyV1;
+  geminiResponseDiagnostics?: GeminiResponseDiagnostics[];
   analyzerFailover?: AnalyzerFailoverObservation;
 }
 

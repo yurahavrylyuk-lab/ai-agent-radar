@@ -1,3 +1,7 @@
+export class ProviderBodyLimitError extends Error {
+  constructor() { super("Provider response exceeded the byte limit."); }
+}
+
 /** Read a complete UTF-8 response within the caller's byte limit and request deadline. */
 export async function readBoundedProviderBody(
   response: Response,
@@ -31,7 +35,7 @@ export async function readBoundedProviderBody(
         return text + decoder.decode();
       }
       bytes += value.byteLength;
-      if (bytes > maximumBytes) throw new Error("Provider response exceeded the byte limit.");
+      if (bytes > maximumBytes) throw new ProviderBodyLimitError();
       text += decoder.decode(value, { stream: true });
     }
   } finally {

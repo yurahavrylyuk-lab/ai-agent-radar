@@ -1,10 +1,11 @@
-import { readBoundedProviderBody } from "../readBoundedProviderBody.js";
+import { ProviderBodyLimitError, readBoundedProviderBody } from "../readBoundedProviderBody.js";
 import { APPROVED_GEMINI_MODELS, type ApprovedGeminiModel } from "../../config/geminiModels.js";
 import { checkGeminiUsage } from "../../services/geminiUsageGuard.js";
 import { classifyGeminiHttpFailure, isReviewedGeminiProviderFailure } from "../../services/geminiFailureClassification.js";
 import { areGeminiTimestampsInSameUtcWindows } from "../../services/geminiAccountingWindows.js";
 import type { GeminiAmbiguityReason, GeminiUsageReservation, GeminiUsageStore } from "../../services/geminiUsageTracker.js";
 import type { RuntimeEnvironment } from "../../services/radarRuntimeConfiguration.js";
+import { geminiErrorCategory, type GeminiResponseDiagnostics } from "../../services/geminiResponseDiagnostics.js";
 import type { AttemptRef, AttemptSettlement, GeminiAttemptTiming, MonitoringTelemetry } from "../../services/monitoringTelemetry.js";
 import type { GeminiBatchAttemptSummary, GeminiBatchRetrySkipReason, GeminiProviderFailureClass } from "../../types/index.js";
 import type { LlmResult } from "./types.js";
@@ -12,7 +13,8 @@ import type { LlmResult } from "./types.js";
 // Allow space for JSON escaping and the usage/steps envelope around Batch's 24 KiB output limit.
 const GEMINI_SUCCESS_RESPONSE_BYTES = 256 * 1024;
 const GEMINI_ERROR_RESPONSE_BYTES = 16 * 1024;
-const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
+const GEMINI_API_VERSION = "v1beta";
+const GEMINI_INTERACTIONS_URL = `https://generativelanguage.googleapis.com/${GEMINI_API_VERSION}/interactions`;
 export const GEMINI_TIMEOUT_MS = 90_000;
 export const GEMINI_BATCH_CUTOFF_MS = 75_000;
 export const MAX_GEMINI_BATCH_DISPATCHES = 3;
@@ -27,7 +29,7 @@ interface GeminiResponse {
 }
 
 interface GeminiErrorBody {
-  error?: { message?: unknown; status?: unknown; details?: unknown };
+  error?: { status?: unknown; details?: unknown };
 }
 
 class GeminiReviewedProviderFailureError extends Error {
@@ -71,6 +73,7 @@ export interface GeminiBatchCycleContext extends GeminiCycleContext {
   retryAttempted: boolean;
   retrySkipReason: GeminiBatchRetrySkipReason;
   attemptTimings: GeminiAttemptTiming[];
+  responseDiagnostics: GeminiResponseDiagnostics[];
   /** Original first-dispatch clock used by the bounded cross-provider admission gate. */
   deadlineStartedAtMonotonic?: number;
 }
@@ -78,7 +81,7 @@ export interface GeminiBatchCycleContext extends GeminiCycleContext {
 /** Create once per cycle; never replace this context to retry a consumed batch. */
 export function createGeminiBatchCycleContext(): GeminiBatchCycleContext {
   return { ...createGeminiCycleContext(), batchStarted: false, reservationAttempts: 0, reservations: 0, providerDispatches: 0,
-    attempts: [], retryEligible: false, retryAttempted: false, retrySkipReason: "none", attemptTimings: [] };
+    attempts: [], retryEligible: false, retryAttempted: false, retrySkipReason: "none", attemptTimings: [], responseDiagnostics: [] };
 }
 
 export interface GeminiDependencies {
@@ -130,21 +133,11 @@ function outputTextOf(response: GeminiResponse): string {
   return response.steps?.find((step) => step.type === "model_output")?.content?.find((part) => part.type === "text")?.text ?? "";
 }
 
-function safeMessage(value: unknown, apiKey: string): string {
-  const message = value instanceof Error ? value.message : typeof value === "string" ? value : "Unknown Gemini API error";
-  return message.replaceAll(apiKey, "[REDACTED]").slice(0, 1_000);
-}
-
 function parseErrorBody(body: string): GeminiErrorBody | undefined {
   try {
     const parsed = JSON.parse(body) as unknown;
     return parsed && typeof parsed === "object" ? parsed as GeminiErrorBody : undefined;
   } catch { return undefined; }
-}
-
-function errorMessage(body: string, parsed: GeminiErrorBody | undefined, apiKey: string): string {
-  const message = parsed?.error?.message ?? parsed?.error?.status;
-  return safeMessage(typeof message === "string" && message ? message : body || "No response body returned.", apiKey);
 }
 
 function initializeFrozenAllowance(context: GeminiCycleContext, check: Awaited<ReturnType<typeof checkGeminiUsage>>): void {
@@ -323,9 +316,10 @@ async function generateWithGeminiPolicy(
       const remainingTimeoutMs = Math.max(1, providerDeadlineMs - (monotonicNow() - deadlineStartedAt));
       const timeout = setTimeout(() => controller.abort(), remainingTimeoutMs);
       let response: Response | undefined;
-      let errorBody: string | undefined;
       let parsedErrorBody: GeminiErrorBody | undefined;
       let geminiResponse: GeminiResponse | undefined;
+      let responseDiagnostics: GeminiResponseDiagnostics | undefined;
+      let responseParsing: GeminiResponseDiagnostics["responseParsing"] = "not_parsed";
       let telemetryObservationFailed = false;
       let timingObservationFailed = false;
       let timing: GeminiAttemptTiming | undefined;
@@ -335,11 +329,22 @@ async function generateWithGeminiPolicy(
       const freezeTiming = (): void => {
         if (!batchContext || timing || dispatchStartedAt === undefined) return;
         const elapsed = Math.trunc(monotonicNow() - dispatchStartedAt);
+        const status = response?.status;
         timing = {
           ordinal: attempt as 1 | 2 | 3,
           requestStartedAt,
           elapsedMs: Number.isSafeInteger(elapsed) && elapsed >= 0 && elapsed <= 180_000 ? elapsed : null,
         };
+        responseDiagnostics = {
+          ordinal: timing.ordinal,
+          httpStatus: status !== undefined && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+          providerErrorCategory: geminiErrorCategory(parsedErrorBody?.error?.status),
+          apiVersion: GEMINI_API_VERSION,
+          model,
+          responseParsing,
+          usageAvailable: false,
+        };
+        batchContext.responseDiagnostics.push(responseDiagnostics);
         batchContext.attemptTimings.push(timing);
       };
       const publishTiming = async (): Promise<void> => {
@@ -389,12 +394,21 @@ async function generateWithGeminiPolicy(
         response = await responsePromise;
         if (response.ok) {
           const body = await readBoundedProviderBody(response, GEMINI_SUCCESS_RESPONSE_BYTES, controller.signal);
-          if (!deadlineExpired()) geminiResponse = JSON.parse(body) as GeminiResponse;
+          if (!deadlineExpired()) {
+            responseParsing = "invalid";
+            geminiResponse = JSON.parse(body) as GeminiResponse;
+            responseParsing = "parsed";
+          }
         } else {
-          errorBody = await readBoundedProviderBody(response, GEMINI_ERROR_RESPONSE_BYTES, controller.signal);
-          if (!deadlineExpired()) parsedErrorBody = parseErrorBody(errorBody);
+          const errorBody = await readBoundedProviderBody(response, GEMINI_ERROR_RESPONSE_BYTES, controller.signal);
+          if (!deadlineExpired()) {
+            parsedErrorBody = parseErrorBody(errorBody);
+            responseParsing = parsedErrorBody ? "parsed" : "invalid";
+          }
         }
       } catch (error) {
+        if (error instanceof ProviderBodyLimitError) responseParsing = "body_limit";
+        else if (response && responseParsing === "not_parsed") responseParsing = "read_failed";
         freezeTiming();
         const timedOut = deadlineExpired();
         const reason: GeminiAmbiguityReason = timedOut
@@ -415,7 +429,7 @@ async function generateWithGeminiPolicy(
         if (timedOut) throw new Error("Gemini request timed out after 90 seconds.");
         if (response?.ok) throw new Error("Gemini response was not valid JSON.");
         if (response !== undefined) throw new Error("Gemini API error response could not be read safely.");
-        throw new Error(`Gemini API request failed: ${safeMessage(error, apiKey)}`);
+        throw new Error("Gemini API request failed before a response was received.");
       } finally { clearTimeout(timeout); }
       freezeTiming();
 
@@ -433,9 +447,8 @@ async function generateWithGeminiPolicy(
       }
 
       if (!response.ok) {
-        const body = errorBody ?? "";
         const parsed = parsedErrorBody;
-        const message = errorMessage(body, parsed, apiKey);
+        const httpError = `HTTP ${response.status}`;
         const failureClass = classifyGeminiHttpFailure(response.status, parsed, model);
         const providerFailureClass: GeminiProviderFailureClass | undefined = isReviewedGeminiProviderFailure(failureClass)
           ? failureClass
@@ -451,7 +464,7 @@ async function generateWithGeminiPolicy(
           if (batchContext) batchContext.attempts.push({ ordinal: attempt as 1 | 2 | 3, failureClass,
             httpStatus: response.status, accountingError: false, accountingOutcome: "transport_ambiguous",
             elapsedMs: Math.min(timeoutMs, Math.max(0, Math.trunc(monotonicNow() - deadlineStartedAt))) });
-          throw new Error(`Gemini API request failed with unconfirmed usage: HTTP ${response.status} ${response.statusText}: ${message}`);
+          throw new Error(`Gemini API request failed with unconfirmed usage: ${httpError}`);
         }
         try { await settleAttempt({ kind: "confirmed_zero", evidence: {
           failureClass, httpStatus: response.status, accountingError: telemetryObservationFailed, observedAt: observedAt(),
@@ -483,7 +496,7 @@ async function generateWithGeminiPolicy(
               batchContext.retrySkipReason = "budget";
               if (dependencies.attemptTelemetry && attemptRef) await dependencies.attemptTelemetry.repository.recordRetryDecision(attemptRef, "stop", "deadline");
               throw new GeminiReviewedProviderFailureError(
-                `Gemini API request failed: HTTP ${response.status} ${response.statusText}: ${message}`,
+                `Gemini API request failed: ${httpError}`,
                 providerFailureClass,
               );
             }
@@ -492,7 +505,7 @@ async function generateWithGeminiPolicy(
             if (monotonicNow() - deadlineStartedAt > batchCutoffMs - 10_000) {
               batchContext.retrySkipReason = "budget";
               throw new GeminiReviewedProviderFailureError(
-                `Gemini API request failed: HTTP ${response.status} ${response.statusText}: ${message}`,
+                `Gemini API request failed: ${httpError}`,
                 providerFailureClass,
               );
             }
@@ -512,7 +525,7 @@ async function generateWithGeminiPolicy(
           break;
         }
         throw new GeminiReviewedProviderFailureError(
-          `Gemini API request failed: HTTP ${response.status} ${response.statusText}: ${message}`,
+          `Gemini API request failed: ${httpError}`,
           providerFailureClass,
         );
       }
@@ -536,6 +549,7 @@ async function generateWithGeminiPolicy(
         throwIfTimingFailed();
         throw new Error("Gemini response did not include valid token usage.");
       }
+      if (responseDiagnostics) responseDiagnostics.usageAvailable = true;
       const { thoughtTokens: _thoughtTokens, ...trackedUsage } = usage;
       try {
         await settleAttempt({ kind: "exact", usage: trackedUsage, evidence: {
