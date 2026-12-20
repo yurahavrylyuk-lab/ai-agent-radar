@@ -1,3 +1,4 @@
+import { acquireScheduledDay } from "../../src/services/dailyAdmission.js";
 import { D1EmailDeliveryLedger } from "../../src/services/d1EmailDeliveryLedger.js";
 import { deliveryIdentity, freezeDelivery, type DeliveryKey } from "../../src/services/emailDeliveryLedger.js";
 import { createDailyEmailContext, finalizeDailyDigest, recoverDailyDelivery, type DailyDeliveryDependencies } from "../../src/services/notificationOrchestrator.js";
@@ -7,6 +8,8 @@ import type { PreparedDailyDigest } from "../../src/types/index.js";
 import initial from "../../migrations/0001_initial.sql";
 // @ts-expect-error local Workerd harness imports reviewed migrations as text.
 import ledgerMigration from "../../migrations/0010_email_delivery_ledger.sql";
+// @ts-expect-error local Workerd harness imports reviewed migrations as text.
+import admissionMigration from "../../migrations/0002_controlled_execution_lock.sql";
 
 interface Env { DB: D1Database }
 const recipient = "owner@example.test";
@@ -19,6 +22,7 @@ async function setup(db: D1Database): Promise<void> {
     for (const statement of statements) await db.prepare(statement).run();
   };
   await apply(initial);
+  await apply(admissionMigration);
   await apply(ledgerMigration);
 }
 
@@ -173,6 +177,12 @@ export default {
     const date = url.searchParams.get("date") ?? "2026-11-04";
     const target = url.searchParams.get("target") ?? "";
     const ledger = new D1EmailDeliveryLedger(env.DB);
+    if (url.pathname === "/daily-admission") {
+      const results = await Promise.all(Array.from({ length: 8 }, () => acquireScheduledDay(env.DB, date)));
+      const rows = await env.DB.prepare("SELECT count(*) AS count FROM controlled_execution_locks WHERE name=?1")
+        .bind(`github-batch:admit:${date}`).first<{ count: number }>();
+      return Response.json({ admitted: results.filter(Boolean).length, rows: rows?.count });
+    }
     if (url.pathname === "/read") return Response.json(summary(await ledger.read(key(date))));
     if (url.pathname === "/notifications") {
       const rows = await env.DB.prepare("SELECT normalized_url,provider_message_id FROM notifications ORDER BY normalized_url").all();

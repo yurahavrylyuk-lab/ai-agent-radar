@@ -243,17 +243,7 @@ async function runBatchMonitoringCycleInternal(dependencies: BatchMonitoringDepe
   });
   result.xBlockedReason = "disabled";
   if (dependencies.dailyDelivery) {
-    const recovered = await recoverDailyDelivery(dependencies.dailyDelivery);
-    if (recovered) {
-      const record = await dependencies.dailyDelivery.ledger.read(dependencies.dailyDelivery.identity.key);
-      const mode = record?.frozen?.mode ?? "status_only";
-      const reason = record?.frozen?.reason ?? "preparation_unavailable";
-      result.delivery = {
-        deliveryMode: mode, deliveryReason: reason,
-        analyzedStories: 0, rawStories: 0, replayStories: 0, ...recovered,
-      };
-      return result;
-    }
+    if (await applyDailyRecovery(result, dependencies.dailyDelivery)) return result;
     try { await dependencies.dailyDelivery.ledger.reconcileOneOlder(dependencies.dailyDelivery.identity.logicalDate); }
     catch { /* older accepted history repair is best effort */ }
   }
@@ -584,6 +574,26 @@ export async function finalizeStatusOnlyMonitoringCycle(
     deliveryMode: digest.mode, deliveryReason: digest.reason,
     analyzedStories: 0, rawStories: 0, replayStories: 0, ...outcome,
   };
+  return result;
+}
+
+async function applyDailyRecovery(result: MonitoringCycleResult, delivery: DailyDeliveryDependencies): Promise<boolean> {
+  const recovered = await recoverDailyDelivery(delivery);
+  if (!recovered) return false;
+  const record = await delivery.ledger.read(delivery.identity.key);
+  result.delivery = {
+    deliveryMode: record?.frozen?.mode ?? "status_only",
+    deliveryReason: record?.frozen?.reason ?? "preparation_unavailable",
+    analyzedStories: 0, rawStories: 0, replayStories: 0, ...recovered,
+  };
+  return true;
+}
+
+/** Repeated scheduled events may only reconcile or recover the frozen delivery. */
+export async function recoverScheduledBatchDelivery(delivery: DailyDeliveryDependencies): Promise<MonitoringCycleResult> {
+  const result = emptyResult(MONITORING_QUERIES.join(" | "), 0);
+  result.xBlockedReason = "disabled";
+  await applyDailyRecovery(result, delivery);
   return result;
 }
 

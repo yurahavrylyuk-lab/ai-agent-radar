@@ -50,6 +50,14 @@ try {
   const receiverUrl=`http://127.0.0.1:${receiver.address().port}/send`;
   workerPort=await unusedPort(); let worker=start(workerPort); await worker.ready;
 
+  const admissionRace=await invoke(workerPort,"/daily-admission","2026-11-04");
+  assert.deepEqual(admissionRace,{admitted:1,rows:1});
+  await stop(worker.child);
+  workerPort=await unusedPort(); worker=start(workerPort); await worker.ready;
+  assert.deepEqual(await invoke(workerPort,"/daily-admission","2026-11-04"),{admitted:0,rows:1});
+  assert.deepEqual(await invoke(workerPort,"/daily-admission","2026-11-05"),{admitted:1,rows:1});
+  console.info("Daily admission: eight-way native D1 contention, restart and UTC date isolation passed");
+
   const race=await invoke(workerPort,"/race","2026-11-04",receiverUrl);
   assert.deepEqual(race.reservations,["committed","superseded"]);
   assert.equal(race.outcome.emailOutcome,"accepted"); assert.equal(race.record.state,"accepted");
