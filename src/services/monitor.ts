@@ -56,6 +56,7 @@ export interface BatchMonitoringDependencies {
   notification: NotificationOrchestratorDependencies & { history: NotificationHistory };
   geminiPreflight: (now: Date) => Promise<GeminiAvailability>;
   analyze: (batch: PreparedBatch) => Promise<BatchAnalysisResult>;
+  getHistoricalAnalyzer?: () => ((batch: PreparedBatch) => Promise<BatchAnalysisResult>) | undefined;
   geminiCycleContext: GeminiBatchCycleContext;
   collectRss: (now: Date) => Promise<RssDiscoveryResult>;
   collectThreads?: (now: Date) => Promise<ThreadsDiscoveryResult>;
@@ -418,15 +419,16 @@ async function runBatchMonitoringCycleInternal(dependencies: BatchMonitoringDepe
     let availability: GeminiAvailability;
     try { availability = safeGeminiAvailability(await dependencies.geminiPreflight(now())); }
     catch { availability = { allowed: false, reason: "usage_state_unavailable" }; }
-    if (!availability.allowed) {
+    const historical = !availability.allowed && availability.reason === "usage_unknown" ? dependencies.getHistoricalAnalyzer?.() : undefined;
+    if (!availability.allowed) result.geminiBlockedReason = availability.reason;
+    if (!availability.allowed && !historical) {
       batch.status = "blocked";
-      result.geminiBlockedReason = availability.reason;
     } else {
-      if (availability.timeoutIncompleteAccounting) result.geminiTimeoutIncompleteAccounting = { ...availability.timeoutIncompleteAccounting };
+      if (availability.allowed && availability.timeoutIncompleteAccounting) result.geminiTimeoutIncompleteAccounting = { ...availability.timeoutIncompleteAccounting };
       result.analysesAttempted = 1;
       let analyzed: BatchAnalysisResult | undefined;
       try {
-        analyzed = await dependencies.analyze(prepared);
+        analyzed = await (historical ?? dependencies.analyze)(prepared);
         batch.status = "validated";
         batch.returnedStories = analyzed.returnedCount;
         batch.acceptedStories = analyzed.selections.length;
@@ -444,7 +446,7 @@ async function runBatchMonitoringCycleInternal(dependencies: BatchMonitoringDepe
           batch.providerFailureClass = providerFailureClass;
         }
         result.failures += 1;
-        const message = batch.status === "timeout"
+        const message = historical ? "OpenAI historical analysis failed" : batch.status === "timeout"
           ? "Gemini batch timeout"
           : batch.status === "invalid_output"
             ? "Gemini batch invalid output"
@@ -591,10 +593,10 @@ async function applyDailyRecovery(result: MonitoringCycleResult, delivery: Daily
 }
 
 /** Repeated scheduled events may only reconcile or recover the frozen delivery. */
-export async function recoverScheduledBatchDelivery(delivery: DailyDeliveryDependencies): Promise<MonitoringCycleResult> {
+export async function recoverScheduledBatchDelivery(delivery: DailyDeliveryDependencies, authorized = true): Promise<MonitoringCycleResult> {
   const result = emptyResult(MONITORING_QUERIES.join(" | "), 0);
   result.xBlockedReason = "disabled";
-  await applyDailyRecovery(result, delivery);
+  if (authorized) await applyDailyRecovery(result, delivery);
   return result;
 }
 

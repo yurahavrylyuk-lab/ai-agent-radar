@@ -1,5 +1,28 @@
 # Daily Self-Improvement Summary
 
+## Builder — OpenAI Continuity V2 local implementation
+
+- Isolated branch `codex/openai-continuity-v2` from remotely verified `cfdd56c81664932c530624910a8878cdfc8a1e18`. Human approval covers this implementation and potential OpenAI expenditure within current quotas. The native historical lane requires the exact opt-in string and is disabled by default. Gateway behavior, ordinary Gemini and exhausted three-confirmed-503 semantics, delivery identity and frozen recovery remain in scope. No production release or activation occurred.
+- A successful original two-row D1 acknowledgement grants the live daily owner. One-way mode transitions, reciprocal exclusion, per-ordinal Gemini reserve/bind/intent guards and both Luna authorization writes require original acknowledgements. Ambiguous grants leave evidence protected. A valid duplicate marker can invoke existing frozen recovery across midnight, while stale events cannot acquire a fresh owner. The historical branch uses a read-only prior-attempt proof and never reserves Gemini. Row 87 is neither named in production eligibility code nor modified.
+- Native preflight uses the existing 2,048-row bounded read mechanism. Above that bound it fails closed. Historical and denied diagnostics are confined to the scheduled summary. Snapshot validation and the delivery schema are unchanged. The Workerd run verified real migrations 0002, 0008 and 0009 and one winner between native and legacy Gateway admission. Grouping the SQL proof predicates resolved a Workerd-only expression-depth error while preserving the original atomic statements.
+- Final local checks passed: 963/963 offline tests (58 new continuity cases), 9/9 Workerd fixtures, build, Worker typecheck, generated-file check, Wrangler dry-run (488.69 KiB raw, 104.96 KiB gzip) and whitespace checks. Synthetic cases cover contention, lost and malformed acknowledgements, incorrect historical identities, fence changes, clock boundaries, exact and unknown settlement, zero Gemini on historical and one distinct acceptance through frozen recovery. An earlier Workerd run hit a local timing interruption in the existing Brave fixture. The clean full rerun passed.
+
+### Complete-cycle resource evidence
+
+Measurements use the pinned baseline and V2 against disposable Workerd D1 with ten synthetic Brave calls and four RSS sources on fresh cycles. The historical maximum fixture has 2,048 Gemini ledger rows. The recovery fixture reads and dispatches a frozen payload at the 278,528-byte stored boundary. D1 calls count one batch as one call. Statements count the operations inside a batch. Row counts are summed local D1 result metadata.
+
+| Path | D1 calls, baseline → V2 | SQL statements, baseline → V2 | Rows read / written, baseline → V2 | Provider HTTP calls, baseline → V2 | Workerd elapsed, baseline → V2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Healthy Gemini | 65 → 66 | 67 → 68 | 261 / 52 → 333 / 56 | 16 → 16 | 33 → 35 ms |
+| Three confirmed 503s | 94 → 96 | 98 → 100 | 439 / 89 → 743 / 95 | 19 → 19 | 5,568 → 5,331 ms |
+| Historical maximum | 51 → 60 | 55 → 61 | 2,367 / 45 → 100,660 / 57 | 15 → 16 | 48 → 58 ms |
+| Historical disabled | 51 → 51 | 55 → 55 | 320 / 45 → 328 / 47 | 15 → 15 | 31 → 28 ms |
+| Large frozen recovery | 16 → 17 | 16 → 17 | 25 / 5 → 33 / 5 | 1 → 1 | 24 → 23 ms |
+
+Node/SQLite sampled process CPU in milliseconds was 39.98 → 11.84 for healthy Gemini, 25.35 → 20.41 for three confirmed 503s, 10.03 → 16.18 for the ordinary-size historical fixture and 5.04 → 6.56 for the disabled fixture. These single-cycle process samples include fixture/runtime overhead and cold-start variability. Workerd elapsed time includes waiting and is not Cloudflare CPU time.
+
+**Release blocked on Workers Free.** Fresh invocation workloads measured 51–96 D1 calls against the documented 50-call Free cap. Hosted CPU and effective scheduling capacity remain unverified. Independent Analyst review, resource fit, exact deployed-scheduler and compatible rollback verification, serialized cutover and separate human authorization are required before production changes. No provider, production D1, deployment, activation, merge, or billing operation was initiated.
+
 ## Builder — PR #43 log-only Gemini diagnostics
 
 - Replaced the initial draft's D1 diagnostic extension with bounded `batch.geminiResponseDiagnostics` in the existing scheduled summary. It retains HTTP status, allowlisted provider error category, API version, approved model, response parsing state and validated usage availability, indexed by the existing attempt ordinal. The log accepts at most three exact, allowlisted objects.

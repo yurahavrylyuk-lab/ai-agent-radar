@@ -8,7 +8,7 @@ import { normalizeDiscoveryUrl, DiscoveryHistoryError, type DiscoveryHistory } f
 import { NotificationHistoryError, type NotificationHistory } from "../src/services/notificationHistoryCore.js";
 import { D1GeminiUsageStore } from "../src/services/d1GeminiUsageStore.js";
 import { D1MonitoringTelemetry } from "../src/services/d1MonitoringTelemetry.js";
-import { createScheduledCycleSummary, createWorkerMonitoringDependencies, type RadarWorkerEnv } from "../src/worker.js";
+import { createScheduledCycleSummary, createWorkerMonitoringDependencies, createWorkerPersistence, type RadarWorkerEnv } from "../src/worker.js";
 import { BraveUsageGuardDeniedError } from "../src/tools/webSearch.js";
 import { createGeminiBatchCycleContext, generateBatchWithGemini } from "../src/tools/llm/gemini.js";
 import type { AgentAnalysis, BatchAnalysisResult, BraveSearchPage, DiscoveryEmailContent, NotificationRecord, PreparedBatch, RssDiscoveryResult, StoredDiscovery, ThreadsDiscoveryResult } from "../src/types/index.js";
@@ -804,7 +804,7 @@ test("successful exact usage followed by invalid Batch output refines the same d
       GEMINI_DAILY_TOKEN_LIMIT: "10000", GEMINI_WEEKLY_TOKEN_LIMIT: "30000", GEMINI_MONTHLY_TOKEN_LIMIT: "100000",
       RESEND_API_KEY: "offline-resend", NOTIFICATION_EMAIL: "offline@example.test",
     } satisfies RadarWorkerEnv;
-    const dependencies = createWorkerMonitoringDependencies(env, { attemptTelemetry: { repository: telemetry, cycleId } });
+    const dependencies = createWorkerMonitoringDependencies({ ...env, DB: undefined }, { attemptTelemetry: { repository: telemetry, cycleId } }, createWorkerPersistence(env));
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async () => new Response(JSON.stringify({ output_text: "not valid batch JSON", usage: {
@@ -974,10 +974,10 @@ test("complete Worker D1 batch composition has one provider dispatch for four se
         assert.equal((email.html.match(/It could be relevant/g) ?? []).length, 2);
         return new Response(JSON.stringify({ id: "one-offline-email" }));
       };
-      const dependencies = createWorkerMonitoringDependencies(env, {
+      const dependencies = createWorkerMonitoringDependencies({ ...env, DB: undefined }, {
         collectRss: async () => emptyRss(),
         onAttemptTiming: async timing => { observedTimings.push({ ...timing }); },
-      });
+      }, createWorkerPersistence(env));
       const result = await run(dependencies);
       assert.equal(result.failures, 0, JSON.stringify(result.outcomes.length ? result.outcomes : result.searchFailures));
       assert.deepEqual(requests, [...Array.from({ length: 10 }, () => "api.search.brave.com"), "generativelanguage.googleapis.com", "api.resend.com"]);

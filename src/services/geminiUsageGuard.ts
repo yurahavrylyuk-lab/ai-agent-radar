@@ -127,8 +127,8 @@ export function getGeminiTimeoutAccountingDiagnostic(
   };
 }
 
-function structuredAccountingBlock(data: GeminiUsageData, now: Date): "usage_unknown" | undefined {
-  const unresolved = data.records.filter(isProtectedGeminiUnresolvedRecord);
+function structuredAccountingBlock(data: GeminiUsageData, now: Date, historicalId?: number): "usage_unknown" | undefined {
+  const unresolved = data.records.filter(record => (historicalId === undefined || record.id !== historicalId) && isProtectedGeminiUnresolvedRecord(record));
   if (unresolved.length > 1) throw new Error("Gemini usage contains conflicting unresolved reservations.");
   if (unresolved.length === 1) return "usage_unknown";
 
@@ -167,6 +167,7 @@ export async function inspectGeminiAvailability(
   reader: GeminiUsageReader,
   environment: RuntimeEnvironment = process.env,
   now = new Date(),
+  onHistoricalCandidate?: (record: GeminiUsageRecord, limits: GeminiUsageLimits) => void,
 ): Promise<GeminiAvailability> {
   let limits: GeminiUsageLimits;
   try { limits = validateGeminiConfiguration(environment); }
@@ -179,7 +180,17 @@ export async function inspectGeminiAvailability(
     if (!isGeminiUsageData(data)) throw new Error("Gemini usage state is invalid.");
     const structuredBlock = structuredAccountingBlock(data, now);
     counts = getGeminiUsageCounts(data.records, now);
-    if (structuredBlock) return { allowed: false, reason: structuredBlock };
+    if (structuredBlock) {
+      if (onHistoricalCandidate && !data.usageUnknown && reachedGeminiBlockedReason(counts, limits) === undefined) {
+        const protectedRows = data.records.filter(isProtectedGeminiUnresolvedRecord);
+        const row = protectedRows[0];
+        if (protectedRows.length === 1 && row && row.id !== undefined && row.accountingStatus === "transport_ambiguous" &&
+          row.ambiguityReason === "response_usage_unavailable" && row.accountingThrough &&
+          parseGeminiUsageTimestamp(row.accountingThrough) < getGeminiUtcAccountingWindows(now).dayStart &&
+          !structuredAccountingBlock(data, now, row.id)) onHistoricalCandidate(row, limits);
+      }
+      return { allowed: false, reason: structuredBlock };
+    }
   } catch { return { allowed: false, reason: "usage_state_unavailable" }; }
 
   if (data.usageUnknown) return { allowed: false, reason: "usage_unknown" };

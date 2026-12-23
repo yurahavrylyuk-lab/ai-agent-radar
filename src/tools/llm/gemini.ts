@@ -1,3 +1,4 @@
+import type { AnalyzerOwnership } from "../../services/analyzerOwnership.js";
 import { ProviderBodyLimitError, readBoundedProviderBody } from "../readBoundedProviderBody.js";
 import { APPROVED_GEMINI_MODELS, type ApprovedGeminiModel } from "../../config/geminiModels.js";
 import { checkGeminiUsage } from "../../services/geminiUsageGuard.js";
@@ -105,6 +106,7 @@ export interface GeminiDependencies {
     settle: (ref: AttemptRef, reservation: GeminiUsageReservation, outcome: AttemptSettlement) => Promise<void>;
   };
   onAttemptTiming?: (timing: GeminiAttemptTiming) => Promise<void>;
+  ownedDispatch?: AnalyzerOwnership;
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -212,6 +214,10 @@ async function generateWithGeminiPolicy(
   const fetchImplementation = dependencies.fetchImplementation ?? fetch;
   const retryDelayMs = dependencies.retryDelayMs ?? GEMINI_503_DELAY_MS;
   const sleepImplementation = dependencies.sleep ?? sleep;
+  const owned = dependencies.ownedDispatch;
+  if (owned && (!batchContext || dependencies.attemptTelemetry?.cycleId !== owned.owner.cycleId)) {
+    throw new Error("Owned Gemini dispatch requires matching attempt telemetry.");
+  }
   const random = dependencies.random ?? Math.random;
   const context = dependencies.cycleContext ?? createGeminiCycleContext();
   const now = dependencies.now ?? (() => new Date());
@@ -242,13 +248,24 @@ async function generateWithGeminiPolicy(
         throw new Error("Gemini request blocked by frozen cycle request allowance.");
       }
 
+      if (owned && batchContext?.deadlineStartedAtMonotonic !== undefined) {
+        const clock = monotonicNow();
+        if (!Number.isFinite(clock) || clock < batchContext.deadlineStartedAtMonotonic ||
+          clock - batchContext.deadlineStartedAtMonotonic > batchCutoffMs - 10_000) {
+          batchContext.retrySkipReason = "budget";
+          throw new Error("Gemini retry reservation deadline expired.");
+        }
+      }
+
       let reservation: Awaited<ReturnType<GeminiUsageStore["reserveRequest"]>>;
       try {
         if (batchContext) batchContext.reservationAttempts += 1;
-        reservation = await tracker.reserveRequest({
+        const record = {
           timestamp: now().toISOString(), provider: "gemini", operation: "analysis", requestCount: 1,
           inputTokens: 0, outputTokens: 0, totalTokens: 0, model,
-        }, { limits: usageCheck.limits, cycleRequestsRemaining: context.remainingRequests ?? 0 });
+        } as const;
+        const admission = { limits: usageCheck.limits, cycleRequestsRemaining: context.remainingRequests ?? 0 };
+        reservation = owned ? await owned.reserveGemini(attempt, record, admission) : await tracker.reserveRequest(record, admission);
       } catch {
         if (batchContext && attempt > 1) batchContext.retrySkipReason = "accounting";
         throw new Error("Gemini request could not be reserved safely.");
@@ -273,14 +290,17 @@ async function generateWithGeminiPolicy(
         else if (outcome.kind === "confirmed_zero") await tracker.confirmZeroRequest(reservation);
         else await preserveAmbiguity(tracker, reservation, outcome.reason);
       };
-      const rejectBoundBeforeDispatch = (message: string): Promise<never> => rejectBeforeDispatch(
-        tracker,
-        reservation,
-        message,
-        () => settleAttempt({ kind: "confirmed_zero", evidence: {
-          failureClass: "none", httpStatus: null, accountingError: false, observedAt: observedAt(),
-        } }),
-      );
+      const rejectBoundBeforeDispatch = async (message: string): Promise<never> => {
+        if (owned) throw new Error(message);
+        return rejectBeforeDispatch(
+          tracker,
+          reservation,
+          message,
+          () => settleAttempt({ kind: "confirmed_zero", evidence: {
+            failureClass: "none", httpStatus: null, accountingError: false, observedAt: observedAt(),
+          } }),
+        );
+      };
       const requireRetryDispatchReserve = async (): Promise<void> => {
         if (batchContext && attempt > 1 && batchContext.deadlineStartedAtMonotonic !== undefined &&
           monotonicNow() - batchContext.deadlineStartedAtMonotonic > batchCutoffMs - 10_000) {
@@ -289,8 +309,11 @@ async function generateWithGeminiPolicy(
         }
       };
       if (dependencies.attemptTelemetry && attemptRef) {
-        try { await dependencies.attemptTelemetry.repository.bindAttempt(attemptRef, reservation); }
-        catch {
+        try {
+          if (owned) await owned.bindGemini(attempt, reservation);
+          else await dependencies.attemptTelemetry.repository.bindAttempt(attemptRef, reservation);
+        } catch {
+          if (owned) throw new Error("Gemini request telemetry could not be bound before provider dispatch.");
           await rejectBeforeDispatch(tracker, reservation, "Gemini request telemetry could not be bound before provider dispatch.");
         }
       }
@@ -360,7 +383,31 @@ async function generateWithGeminiPolicy(
           throw new Error("Gemini provider outcome was settled, but latency telemetry could not be recorded safely.");
         }
       };
-      if (dependencies.attemptTelemetry && attemptRef) {
+      const request: RequestInit = {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify(batchContext ? { model, input, generation_config: { thinking_level: "low" } } : { model, input }),
+        signal: controller.signal,
+      };
+      if (owned) {
+        try {
+          await requireRetryDispatchReserve();
+          const beforeIntent = monotonicNow();
+          if (!Number.isFinite(beforeIntent) || beforeIntent < deadlineStartedAt || controller.signal.aborted ||
+            beforeIntent - deadlineStartedAt >= providerDeadlineMs ||
+            (attempt > 1 && beforeIntent - deadlineStartedAt > batchCutoffMs - 10_000)) throw new Error("Gemini dispatch deadline expired.");
+          await owned.authorizeGemini(attempt, reservation, usageCheck.limits);
+          const afterIntent = monotonicNow();
+          if (!Number.isFinite(afterIntent) || afterIntent < beforeIntent || controller.signal.aborted ||
+            afterIntent - deadlineStartedAt >= providerDeadlineMs ||
+            (attempt > 1 && afterIntent - deadlineStartedAt > batchCutoffMs - 10_000) ||
+            !areGeminiTimestampsInSameUtcWindows(reservation.record.timestamp, now())) throw new Error("Gemini dispatch deadline expired.");
+        } catch {
+          clearTimeout(timeout);
+          if (batchContext) batchContext.retrySkipReason = "accounting";
+          throw new Error("Gemini dispatch authority was not confirmed safely.");
+        }
+      } else if (dependencies.attemptTelemetry && attemptRef) {
         try { await dependencies.attemptTelemetry.repository.markDispatchIntent(attemptRef); }
         catch {
           clearTimeout(timeout);
@@ -368,7 +415,7 @@ async function generateWithGeminiPolicy(
           throw new Error("Gemini request telemetry intent could not be recorded before provider dispatch.");
         }
       }
-      await requireRetryDispatchReserve();
+      if (!owned) await requireRetryDispatchReserve();
       try {
         if (batchContext) batchContext.providerDispatches += 1;
         dispatchStartedAt = monotonicNow();
@@ -376,18 +423,14 @@ async function generateWithGeminiPolicy(
         let responsePromise: Promise<Response> | undefined;
         let synchronousDispatchError: unknown;
         try {
-          responsePromise = fetchImplementation(GEMINI_INTERACTIONS_URL, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-            body: JSON.stringify(batchContext
-              ? { model, input, generation_config: { thinking_level: "low" } }
-              : { model, input }),
-            signal: controller.signal,
-          });
+          responsePromise = fetchImplementation(GEMINI_INTERACTIONS_URL, request);
+          if (owned) void responsePromise.catch(() => undefined);
         } catch (error) { synchronousDispatchError = error; }
         if (dependencies.attemptTelemetry && attemptRef) {
-          try { await dependencies.attemptTelemetry.repository.markDispatchObserved(attemptRef); }
-          catch { telemetryObservationFailed = true; }
+          try {
+            if (owned) await owned.observeGemini(attempt, reservation);
+            else await dependencies.attemptTelemetry.repository.markDispatchObserved(attemptRef);
+          } catch { telemetryObservationFailed = true; }
         }
         if (synchronousDispatchError !== undefined) throw synchronousDispatchError;
         if (!responsePromise) throw new Error("Gemini fetch did not return a response promise.");

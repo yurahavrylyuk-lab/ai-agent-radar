@@ -23,9 +23,12 @@ class Statement {
   }
   async all<T>(): Promise<D1Result<T>> {
     this.owner.calls.all++;
-    this.owner.fail(this.sql, "read");
+    const isWrite = /\bRETURNING\b/i.test(this.sql);
+    this.owner.fail(this.sql, isWrite ? "before" : "read");
     const compiled = this.compiled();
-    return { success: true, results: this.owner.database.prepare(compiled.query).all(...compiled.values) as T[], meta: {} as D1Meta };
+    const results = this.owner.database.prepare(compiled.query).all(...compiled.values) as T[];
+    if (isWrite) this.owner.fail(this.sql, "after");
+    return { success: true, results, meta: { changes: isWrite ? results.length : 0 } as D1Meta };
   }
   async run(): Promise<D1Result> {
     this.owner.calls.run++;

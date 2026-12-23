@@ -1,23 +1,24 @@
-import { acquireScheduledDay } from "./services/dailyAdmission.js";
+import { AnalyzerOwnership, identifyHistoricalAttempt, type OwnedScheduledCycle } from "./services/analyzerOwnership.js";
+import { acquireOwnedScheduledDay } from "./services/dailyAdmission.js";
 import { D1BraveUsageStore } from "./services/d1BraveUsageStore.js";
 import { D1DiscoveryHistory } from "./services/d1DiscoveryHistory.js";
-import { D1GeminiUsageStore } from "./services/d1GeminiUsageStore.js";
+import { D1GeminiUsageStore, GEMINI_AUTHORITY_READ_LIMIT } from "./services/d1GeminiUsageStore.js";
 import { D1NotificationHistory } from "./services/d1NotificationHistory.js";
 import { D1MonitoringTelemetry } from "./services/d1MonitoringTelemetry.js";
-import { D1OpenAIFallbackUsageStore } from "./services/d1OpenAIFallbackUsageStore.js";
+import { D1OpenAIFallbackUsageStore, ownedHistoricalLunaStore, ownedLuna503Store } from "./services/d1OpenAIFallbackUsageStore.js";
 import { D1EmailDeliveryLedger } from "./services/d1EmailDeliveryLedger.js";
 import { deliveryIdentity } from "./services/emailDeliveryLedger.js";
 import type { DeliveryLedger } from "./services/emailDeliveryLedger.js";
 import type { DiscoveryHistory } from "./services/discoveryHistoryCore.js";
 import type { NotificationHistory } from "./services/notificationHistoryCore.js";
 import type { BraveUsageStore } from "./services/usageTracker.js";
-import type { GeminiUsageStore } from "./services/geminiUsageTracker.js";
-import type { FailoverDependencies } from "./services/batchAnalyzerFailover.js";
+import type { GeminiUsageRecord, GeminiUsageStore } from "./services/geminiUsageTracker.js";
+import type { AnalyzerOwnershipObservation, FailoverDependencies } from "./services/batchAnalyzerFailover.js";
 import { projectGeminiResponseDiagnostics } from "./services/geminiResponseDiagnostics.js";
 import { attachRssDiagnostics, isTotalDiscoveryOutage, validateAnalyzerFailoverObservation, validateDeliveryLedgerObservation, validateThreadsCycleMetrics, type AnalyzerFailoverObservation, type CycleLatencyV1, type CycleSnapshotV1, type GeminiAttemptTiming, type MonitoringTelemetry } from "./services/monitoringTelemetry.js";
-import { inspectGeminiAvailability } from "./services/geminiUsageGuard.js";
+import { inspectGeminiAvailability, type GeminiUsageLimits } from "./services/geminiUsageGuard.js";
 import { analyzeBatch, BatchAnalysisError } from "./services/analysisAgent.js";
-import { analyzeBatchWithFailover } from "./services/batchAnalyzerFailover.js";
+import { analyzeBatchWithFailover, analyzeHistoricalContinuity } from "./services/batchAnalyzerFailover.js";
 import { parseOpenAIFallbackLimits } from "./config/openaiFallback.js";
 import { createMonitoringRuntimeConfiguration } from "./services/radarRuntimeConfiguration.js";
 import { createGeminiBatchCycleContext, generateBatchWithGemini } from "./tools/llm/gemini.js";
@@ -30,7 +31,7 @@ import { RSS_FEEDS } from "./config/rssSources.js";
 import { rssStructuralSubreasons } from "./types/index.js";
 import { collectThreads } from "./services/threadsDiscovery.js";
 import { THREADS_QUERIES } from "./config/threadsSources.js";
-import type { BatchCycleMetrics, MonitoringCycleResult, RssCycleMetrics, ThreadsCycleMetrics } from "./types/index.js";
+import type { BatchCycleMetrics, MonitoringCycleResult, PreparedBatch, RssCycleMetrics, ThreadsCycleMetrics } from "./types/index.js";
 import { handleEmailFeedbackRoute } from "./services/emailFeedbackRoutes.js";
 import { D1EmailFeedbackStore } from "./services/d1EmailFeedbackStore.js";
 import { calculateFeedbackPreferenceProfile, type FeedbackPreferenceProfile } from "./services/feedbackPreferences.js";
@@ -61,6 +62,7 @@ export interface RadarWorkerEnv {
   X_DISCOVERY_ENABLED?: string;
   X_BEARER_TOKEN?: string;
   OPENAI_API_KEY?: string;
+  OPENAI_HISTORICAL_GEMINI_CONTINUITY_ENABLED?: string;
   OPENAI_DAILY_REQUEST_LIMIT?: string;
   OPENAI_WEEKLY_REQUEST_LIMIT?: string;
   OPENAI_MONTHLY_REQUEST_LIMIT?: string;
@@ -88,6 +90,7 @@ function feedbackConfiguration(env:BatchRuntimeEnvironment) {
 }
 
 export interface ScheduledCycleSummary {
+  analyzerOwnership?: AnalyzerOwnershipObservation;
   dailyAdmission?: "admitted" | "duplicate_recovery" | "held_before_freeze";
   batch?: BatchCycleMetrics;
   rss?: RssCycleMetrics;
@@ -469,6 +472,8 @@ export interface WorkerMonitoringDependencyOverrides {
   readonly collectRss?: BatchMonitoringDependencies["collectRss"];
   readonly collectThreads?: BatchMonitoringDependencies["collectThreads"];
   readonly attemptTelemetry?: { repository: MonitoringTelemetry; cycleId: string };
+  readonly owner?: OwnedScheduledCycle;
+  readonly onOwnership?: (observation: AnalyzerOwnershipObservation) => void;
   readonly onAttemptTiming?: (timing: GeminiAttemptTiming) => Promise<void>;
   readonly cycleStartedAtMonotonic?: number;
   readonly monotonicNow?: () => number;
@@ -510,10 +515,64 @@ export function createWorkerMonitoringDependencies(
   const monotonicNow = overrides.monotonicNow ?? (() => performance.now());
   const workerSearchPage = overrides.searchPage ?? searchWebPage;
 
+  const db = env.DB;
+  const historicalEnabled = !!db && !!overrides.owner && env.OPENAI_HISTORICAL_GEMINI_CONTINUITY_ENABLED === "true";
+  const ownership = db && overrides.owner ? new AnalyzerOwnership(db, overrides.owner, historicalEnabled) : undefined;
+  const nativeTelemetry = db && ownership ? { repository: new D1MonitoringTelemetry(db), cycleId: ownership.owner.cycleId } : undefined;
+  const attemptTelemetry = db ? nativeTelemetry : overrides.attemptTelemetry;
+  const geminiStore = db ? new D1GeminiUsageStore(db, GEMINI_AUTHORITY_READ_LIMIT) : persistence.geminiUsageStore;
+  const openaiLimits = parseOpenAIFallbackLimits(env as unknown as Record<string, string | undefined>);
+  let historical: { record: GeminiUsageRecord; limits: GeminiUsageLimits } | undefined;
+  let healthyLimits: GeminiUsageLimits | undefined;
+  let lastOwnership: AnalyzerOwnershipObservation | undefined;
+  const reportOwnership = (observation: AnalyzerOwnershipObservation) => {
+    lastOwnership = observation;
+    try { overrides.onOwnership?.(observation); } catch { /* Optional display telemetry. */ }
+  };
+  const reportGemini = (outcome: AnalyzerOwnershipObservation["outcome"], denial: AnalyzerOwnershipObservation["denial"]) => {
+    if (ownership) reportOwnership({ cycleId: ownership.owner.cycleId, mode: "gemini", outcome, denial });
+  };
+  const lunaDependencies = {
+    cycleStartedAtMonotonic: overrides.cycleStartedAtMonotonic ?? Number.NaN, monotonicNow,
+    limits: openaiLimits, apiKey: env.OPENAI_API_KEY, consumed: failoverConsumed, onOwnership: reportOwnership,
+  };
+
   return {
     history: persistence.discoveryHistory,
     geminiCycleContext,
-    geminiPreflight: (now) => inspectGeminiAvailability(persistence.geminiUsageStore, configuration.environment, now),
+    geminiPreflight: async now => {
+      historical = undefined;
+      const availability = await inspectGeminiAvailability(geminiStore, configuration.environment, now,
+        historicalEnabled ? (record, limits) => { historical = { record, limits }; } : undefined);
+      healthyLimits = availability.allowed ? availability.limits : undefined;
+      if (historicalEnabled && ownership && !availability.allowed && !historical) {
+        reportOwnership({ cycleId: ownership.owner.cycleId, mode: "historical", outcome: "denied",
+          denial: availability.reason === "invalid_configuration" ? "configuration" : "evidence" });
+      }
+      return availability;
+    },
+    getHistoricalAnalyzer: () => {
+      const candidate = historical;
+      if (!db || !ownership || !historicalEnabled || !candidate) return undefined;
+      const owner = ownership.owner;
+      return async (batch: PreparedBatch) => {
+        let evidence;
+        try { evidence = await identifyHistoricalAttempt(db, candidate.record); }
+        catch {
+          reportOwnership({ cycleId: owner.cycleId, mode: "historical", outcome: "denied", denial: "evidence" });
+          throw new Error("Historical Gemini evidence could not be read safely.");
+        }
+        if (!evidence) {
+          reportOwnership({ cycleId: owner.cycleId, mode: "historical", outcome: "denied", denial: "evidence" });
+          throw new Error("Historical Gemini evidence was incomplete.");
+        }
+        return analyzeHistoricalContinuity(batch, owner, {
+          ...lunaDependencies,
+          store: ownedHistoricalLunaStore(db, ownership, evidence, candidate.limits),
+          selectHistorical: () => ownership.selectHistorical(evidence, candidate.limits),
+        });
+      };
+    },
     searchPage: (query, options) => workerSearchPage(query, {
       usageTracker: persistence.braveUsageStore,
       environment: configuration.environment,
@@ -530,39 +589,50 @@ export function createWorkerMonitoringDependencies(
     })),
     getAnalyzerFailoverObservation: () => analyzerFailover,
     analyze: async batch => {
+      if (db) {
+        if (!ownership || !healthyLimits || !attemptTelemetry) throw new Error("Native Gemini analysis requires acknowledged cycle ownership.");
+        try {
+          if (!await ownership.selectGemini(healthyLimits)) throw new Error("Gemini lane was not admitted.");
+        } catch {
+          reportGemini("denied", "authority");
+          throw new Error("Gemini lane was not acknowledged.");
+        }
+        reportGemini("selected", "none");
+      }
       try {
-        return await analyzeBatchWithFailover(batch, {
+        const analysis = await analyzeBatchWithFailover(batch, {
+          ...lunaDependencies,
           primary: () => analyzeBatch(batch, {
             generate: input => generateBatchWithGemini(input, {
-            usageTracker: persistence.geminiUsageStore,
+            usageTracker: geminiStore,
             environment: configuration.environment,
             cycleContext: geminiCycleContext,
             monotonicNow,
-            ...(overrides.attemptTelemetry === undefined ? {} : {
+            ownedDispatch: ownership,
+            ...(attemptTelemetry === undefined ? {} : {
               attemptTelemetry: {
-                repository: overrides.attemptTelemetry.repository,
-                cycleId: overrides.attemptTelemetry.cycleId,
-                settle: (ref, reservation, outcome) => persistence.geminiUsageStore.settleObservedAttempt(ref, reservation, outcome),
+                repository: attemptTelemetry.repository,
+                cycleId: attemptTelemetry.cycleId,
+                settle: (ref, reservation, outcome) => geminiStore.settleObservedAttempt(ref, reservation, outcome),
               },
             }),
             ...(overrides.onAttemptTiming === undefined ? {} : { onAttemptTiming: overrides.onAttemptTiming }),
             }),
           }),
           geminiContext: geminiCycleContext,
-          cycleId: overrides.attemptTelemetry?.cycleId ?? "",
-          cycleStartedAtMonotonic: overrides.cycleStartedAtMonotonic ?? Number.NaN,
-          monotonicNow,
-          store: persistence.openaiFallbackUsageStore,
-          limits: parseOpenAIFallbackLimits(env as unknown as Record<string, string | undefined>),
-          apiKey: env.OPENAI_API_KEY,
-          consumed: failoverConsumed,
+          cycleId: attemptTelemetry?.cycleId ?? "",
+          store: db && ownership ? ownedLuna503Store(db, ownership) : persistence.openaiFallbackUsageStore,
+          ownership,
           onObservation: value => { analyzerFailover = validateAnalyzerFailoverObservation(value); },
         });
+        if (lastOwnership?.mode === "gemini") reportGemini("success", "none");
+        return analysis;
       } catch (error) {
+        if (lastOwnership?.mode === "gemini") reportGemini("failed", geminiCycleContext.retrySkipReason === "accounting" ? "accounting" : "provider");
         const last = geminiCycleContext.attempts.at(-1);
-        if (error instanceof BatchAnalysisError && overrides.attemptTelemetry && last?.accountingOutcome === "exact") {
-          await overrides.attemptTelemetry.repository.recordEvidence(
-            { cycleId: overrides.attemptTelemetry.cycleId, ordinal: last.ordinal },
+        if (error instanceof BatchAnalysisError && attemptTelemetry && last?.accountingOutcome === "exact") {
+          await attemptTelemetry.repository.recordEvidence(
+            { cycleId: attemptTelemetry.cycleId, ordinal: last.ordinal },
             { failureClass: "response_invalid", httpStatus: last.httpStatus ?? null, accountingError: false, observedAt: new Date().toISOString() },
           );
           last.failureClass = "response_invalid";
@@ -586,6 +656,7 @@ export async function runScheduledMonitoring(
   dependencies: ScheduledMonitoringDependencies = {},
 ): Promise<MonitoringCycleResult> {
   let dailyAdmission: ScheduledCycleSummary["dailyAdmission"];
+  let analyzerOwnership: AnalyzerOwnershipObservation | undefined;
   const runCycle = dependencies.runCycle ?? (async () => {
     const cycleStartedAtMonotonic = performance.now();
     const context = createDailyEmailContext();
@@ -615,12 +686,16 @@ export async function runScheduledMonitoring(
     };
     // The Node runner already acquires this same key through its gateway before entering here.
     // Native scheduled execution must acquire it directly before any fresh cycle work.
+    const cycleId = env.DB ? crypto.randomUUID() : dependencies.cycleId ?? crypto.randomUUID();
+    let owner: OwnedScheduledCycle | undefined;
     if (env.DB) {
-      if (!await acquireScheduledDay(env.DB, identity.logicalDate)) {
-        const recovered = await recoverScheduledBatchDelivery(dailyDelivery);
+      const admission = await acquireOwnedScheduledDay(env.DB, identity.logicalDate, cycleId, identity.scheduledAt);
+      if (admission.kind !== "owned") {
+        const recovered = await recoverScheduledBatchDelivery(dailyDelivery, admission.kind === "duplicate");
         dailyAdmission = recovered.delivery ? "duplicate_recovery" : "held_before_freeze";
         return recovered;
       }
+      owner = admission.owner;
       dailyAdmission = "admitted";
     }
     if (feedbackStore || gatewayFeedback) {
@@ -629,7 +704,6 @@ export async function runScheduledMonitoring(
         else await gatewayFeedback?.pruneExpired();
       } catch { /* bounded feedback cleanup never changes delivery authority */ }
     }
-    const cycleId = dependencies.cycleId ?? crypto.randomUUID();
     let cycleCreated = false;
     let latestSnapshot: CycleSnapshotV1 | undefined;
     const warnRssOmission = createRssDiagnosticsOmissionReporter(cycleId, dependencies.logWarning);
@@ -666,6 +740,8 @@ export async function runScheduledMonitoring(
       };
       const cycleDependencies = createWorkerMonitoringDependencies(env, {
         attemptTelemetry: { repository: telemetry, cycleId },
+        owner,
+        onOwnership: observation => { analyzerOwnership = observation; },
         onAttemptTiming,
         cycleStartedAtMonotonic,
         dailyDelivery,
@@ -691,6 +767,7 @@ export async function runScheduledMonitoring(
   (dependencies.logInfo ?? ((summary) => console.info(summary)))({
     ...createScheduledCycleSummary(result, env),
     ...(dailyAdmission && { dailyAdmission }),
+    ...(analyzerOwnership && { analyzerOwnership }),
   });
   return result;
 }
