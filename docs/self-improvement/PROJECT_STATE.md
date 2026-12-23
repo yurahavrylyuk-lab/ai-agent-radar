@@ -1,5 +1,9 @@
 # AI Agent Radar project state
 
+## OpenAI Continuity V2 — Human-approved scope
+
+The human owner approved local implementation of [OpenAI Continuity V2](OPENAI_CONTINUITY_DESIGN_V2.md) against GitHub main `cfdd56c81664932c530624910a8878cdfc8a1e18`. Approval covers the narrow historical-ambiguity OpenAI eligibility and potential API expenditure within the existing configured OpenAI quotas. Historical continuity remains disabled by default. Production deployment, enablement, migrations, manual dispatch and billing changes are separate gates. Row 87 and all accounting evidence are outside mutation scope.
+
 ## Current repository and release state — 2026-11-26
 
 Local and GitHub `main` were verified at `6d6b4121e3075d8985d0dc2dd48983893e4b83b4`. The dated entries below preserve original evidence and status at each checkpoint. This section supersedes their earlier current-state labels.

@@ -69,7 +69,7 @@ test("competing same-day scheduled invocations share one durable claim; restart 
   try {
     await Promise.all([runScheduledMonitoring(environment(d1), deps), runScheduledMonitoring(environment(d1), deps)]);
     assert.deepEqual(providers.counts, { brave: 10, rss: 4, gemini: 1, resend: 1 });
-    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM controlled_execution_locks").get()!.count, 1);
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM controlled_execution_locks").get()!.count, 2);
     assert.equal(sqlite.prepare("SELECT count(*) AS count FROM monitoring_cycles").get()!.count, 1);
     assert.deepEqual(sqlite.prepare("SELECT state, mode FROM email_deliveries").all(), [{ state: "ambiguous", mode: "normal" }]);
     // A fresh store represents a restarted Worker; persisted authority remains in D1.
@@ -109,11 +109,13 @@ test("lost admission acknowledgement fails closed and UTC-day keys remain distin
       await assert.rejects(run(d1, date));
       const restarted = new SqliteD1(sqlite);
       await run(restarted, date);
-      assert.equal(restarted.calls.run, 1);
-      assert.equal(restarted.calls.first + restarted.calls.all + restarted.calls.batch, 1);
+      assert.equal(restarted.calls.run, 0);
+      assert.equal(restarted.calls.first + restarted.calls.all + restarted.calls.batch, 3);
     }
     assert.deepEqual(sqlite.prepare("SELECT name FROM controlled_execution_locks ORDER BY name").all(),
-      [{ name: "github-batch:admit:2026-11-25" }, { name: "github-batch:admit:2026-11-26" }]);
+      [{ name: "github-batch:admit:2026-11-25" }, { name: "github-batch:admit:2026-11-26" },
+        { name: sqlite.prepare("SELECT name FROM controlled_execution_locks WHERE name LIKE 'radar:v2:2026-11-25:%:pending'").get()!.name },
+        { name: sqlite.prepare("SELECT name FROM controlled_execution_locks WHERE name LIKE 'radar:v2:2026-11-26:%:pending'").get()!.name }]);
     assert.deepEqual(summaries.map(summary => summary.dailyAdmission), ["held_before_freeze", "held_before_freeze"]);
     assert.deepEqual(providers.counts, { brave: 0, rss: 0, gemini: 0, resend: 0 });
     assert.equal(sqlite.prepare("SELECT count(*) AS count FROM email_deliveries").get()!.count, 0);

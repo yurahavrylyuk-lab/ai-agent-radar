@@ -1,3 +1,7 @@
+import { AuthorityBindings, bindOwner, databaseNow, dayStart, exhaustedGemini, historicalGemini, isCanonicalInstant,
+  liveOwner, lunaDayConflict, monthStart, noLuna, requireOwnedDatabase, tomorrow, weekStart,
+  type AnalyzerOwnership, type HistoricalGeminiEvidence, type OwnedScheduledCycle } from "./analyzerOwnership.js";
+import type { GeminiUsageLimits } from "./geminiUsageGuard.js";
 import { OPENAI_FALLBACK, type OpenAIFallbackLimits } from "../config/openaiFallback.js";
 
 export interface OpenAIExactUsage { inputTokens: number; outputTokens: number; totalTokens: number; }
@@ -109,4 +113,135 @@ export class D1OpenAIFallbackUsageStore {
   async cancelBeforeDispatch(ref:LunaReservation) {
     await this.transition(ref,"UPDATE openai_fallback_usage SET state='cancelled_pre_dispatch',failure_class='not_admitted',settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),accounting_through=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE cycle_id=?1 AND attempt_id=?2 AND scheduled_at=?3 AND reserved_at=?4 AND state='reserved' AND dispatch_status IN ('not_dispatched','intent') RETURNING cycle_id",[ref.cycleId,ref.attemptId,ref.scheduledAt,ref.reservedAt],row=>row.state==="cancelled_pre_dispatch");
   }
+}
+
+type OwnedLunaLane =
+  | { kind: "luna503" }
+  | { kind: "historical"; evidence: HistoricalGeminiEvidence; geminiLimits: GeminiUsageLimits };
+type LunaAuthorityRow = { cycle_id: string; attempt_id: string; scheduled_at: string; reserved_at: string;
+  started_at: string | null; dispatch_status: string };
+
+function ownedLunaBudget(b: AuthorityBindings, limits: OpenAIFallbackLimits, reserve: boolean): string {
+  const request = [limits.dailyRequests, limits.weeklyRequests, limits.monthlyRequests];
+  const tokens = [limits.dailyTokens, limits.weeklyTokens, limits.monthlyTokens];
+  return [dayStart, weekStart, monthStart].map((start, index) => {
+    const daily = index === 0 ? ` AND reserved_at<${tomorrow}` : "";
+    return `((SELECT coalesce(sum(request_count),0) FROM openai_fallback_usage
+        WHERE accounting_through>=${start}${daily})+${reserve ? 1 : 0}<=${b.bind(request[index])}
+      AND (SELECT coalesce(sum(CASE state WHEN 'exact' THEN total_tokens WHEN 'cancelled_pre_dispatch' THEN 0
+        ELSE reserved_total END),0) FROM openai_fallback_usage WHERE accounting_through>=${start})
+        +${reserve ? OPENAI_FALLBACK.reservationTokens : 0}<=${b.bind(tokens[index])})`;
+  }).join(" AND ");
+}
+
+/** Native-only authority. The legacy Gateway adapter retains its separate API. */
+class OwnedLunaUsageStore {
+  private readonly settlement: D1OpenAIFallbackUsageStore;
+  private reservationRequested = false;
+  private readonly reservations = new WeakMap<LunaReservation, OpenAIFallbackLimits>();
+  private readonly intents = new WeakMap<LunaReservation, { startedAt: string; limits: OpenAIFallbackLimits }>();
+
+  private readonly owner: OwnedScheduledCycle;
+
+  constructor(private readonly db: D1Database, private readonly ownership: AnalyzerOwnership, private readonly lane: OwnedLunaLane) {
+    this.owner = ownership.owner;
+    requireOwnedDatabase(this.owner, db);
+    this.settlement = new D1OpenAIFallbackUsageStore(db);
+  }
+
+  private proof(b: AuthorityBindings) {
+    const mode = this.lane.kind === "luna503" ? "luna503" : `historical:${this.lane.evidence.id}` as const;
+    this.ownership.requireMode(mode);
+    const p = bindOwner(b, this.owner, mode);
+    const evidence = this.lane.kind === "luna503" ? exhaustedGemini(p) : historicalGemini(b, p, this.lane.evidence, this.lane.geminiLimits);
+    return { ...p, sql: `(${liveOwner(p)}) AND (${evidence})` };
+  }
+
+  async reserve(cycleId: string, limits: OpenAIFallbackLimits): Promise<LunaReservation | null> {
+    if (cycleId !== this.owner.cycleId || !validateLimits(limits) || this.reservationRequested) return null;
+    this.reservationRequested = true;
+    const attemptId = crypto.randomUUID();
+    const b = new AuthorityBindings();
+    const p = this.proof(b);
+    const rows = await b.write<LunaAuthorityRow>(this.db, `INSERT INTO openai_fallback_usage
+      (cycle_id,attempt_id,scheduled_at,model,reserved_at,accounting_through,request_count,reserved_input,reserved_output,reserved_total,state,dispatch_status,failure_class)
+      SELECT c.cycle_id,${b.bind(attemptId)},c.scheduled_at,'gpt-6-luna',${databaseNow},${databaseNow},1,12288,12288,24576,'reserved','not_dispatched','none'
+      FROM monitoring_cycles c WHERE c.cycle_id=${p.c} AND c.scheduled_at=${p.s}
+      AND (${p.sql}) AND ${noLuna(p.c)}
+      AND NOT EXISTS (SELECT 1 FROM openai_fallback_usage
+        WHERE cycle_id=${p.c} OR scheduled_at=c.scheduled_at OR state IN ('reserved','unknown') OR budget_anomaly=1)
+      AND (${ownedLunaBudget(b, limits, true)})
+      RETURNING cycle_id,attempt_id,scheduled_at,reserved_at,started_at,dispatch_status`);
+    if (rows.length === 0) return null;
+    const row = rows[0];
+    if (rows.length !== 1 || row?.cycle_id !== cycleId || row.attempt_id !== attemptId || row.scheduled_at !== this.owner.scheduledAt ||
+      !isCanonicalInstant(row.reserved_at) || row.reserved_at < this.owner.admittedAt || row.reserved_at.slice(0, 10) !== this.owner.day ||
+      row.started_at !== null || row.dispatch_status !== "not_dispatched") {
+      throw new Error("OpenAI reservation was not acknowledged.");
+    }
+    const ref = Object.freeze({ cycleId, attemptId, scheduledAt: row.scheduled_at, reservedAt: row.reserved_at });
+    this.reservations.set(ref, { ...limits });
+    return ref;
+  }
+
+  private async authorize(ref: LunaReservation, stage: "intent" | "observed"): Promise<void> {
+    const intent = this.intents.get(ref);
+    const limits = stage === "intent" ? this.reservations.get(ref) : intent?.limits;
+    const started = intent?.startedAt;
+    if (!limits || (stage === "observed" && started === undefined)) throw new Error("OpenAI dispatch identity was not acknowledged.");
+    // Consuming local authority before a write prevents continuation after a lost reply.
+    this.reservations.delete(ref);
+    this.intents.delete(ref);
+    const b = new AuthorityBindings();
+    const p = this.proof(b);
+    const attempt = b.bind(ref.attemptId), reserved = b.bind(ref.reservedAt);
+    const prior = stage === "intent" ? "dispatch_status='not_dispatched' AND started_at IS NULL"
+      : `dispatch_status='intent' AND started_at=${b.bind(started)} AND started_at BETWEEN reserved_at AND ${databaseNow}`;
+    const setStart = stage === "intent" ? `,started_at=${databaseNow}` : "";
+    const rows = await b.write<LunaAuthorityRow>(this.db, `UPDATE openai_fallback_usage
+      SET dispatch_status='${stage}',accounting_through=${databaseNow}${setStart}
+      WHERE (${prior}) AND (${p.sql})
+      AND (cycle_id=${p.c} AND attempt_id=${attempt} AND scheduled_at=${p.s} AND reserved_at=${reserved}
+        AND date(reserved_at)=${p.d} AND model='gpt-6-luna' AND request_count=1)
+      AND (reserved_input=12288 AND reserved_output=12288 AND reserved_total=24576
+        AND state='reserved' AND settled_at IS NULL AND budget_anomaly=0
+        AND input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL
+        AND accounting_through BETWEEN reserved_at AND ${databaseNow})
+      AND NOT EXISTS (SELECT 1 FROM openai_fallback_usage WHERE attempt_id<>${attempt}
+        AND (${lunaDayConflict(p.c)} OR state IN ('reserved','unknown') OR budget_anomaly=1))
+      AND (${ownedLunaBudget(b, limits, false)})
+      RETURNING cycle_id,attempt_id,scheduled_at,reserved_at,started_at,dispatch_status`);
+    const row = rows[0];
+    if (rows.length !== 1 || row?.cycle_id !== ref.cycleId || row.attempt_id !== ref.attemptId ||
+      row.scheduled_at !== ref.scheduledAt || row.reserved_at !== ref.reservedAt || row.dispatch_status !== stage ||
+      !isCanonicalInstant(row.started_at) || row.started_at < ref.reservedAt || row.started_at.slice(0, 10) !== this.owner.day ||
+      (stage === "observed" && row.started_at !== started)) {
+      throw new Error("OpenAI dispatch authority was not acknowledged.");
+    }
+    if (stage === "intent") this.intents.set(ref, { startedAt: row.started_at, limits });
+  }
+
+  async markIntent(ref: LunaReservation): Promise<void> {
+    await this.authorize(ref, "intent");
+  }
+
+  async markObserved(ref: LunaReservation): Promise<void> {
+    await this.authorize(ref, "observed");
+  }
+
+  settleExact(ref: LunaReservation, usage: OpenAIExactUsage, evidence: LunaEvidence): Promise<void> {
+    return this.settlement.settleExact(ref, usage, evidence);
+  }
+
+  markUnknown(ref: LunaReservation, evidence: LunaEvidence): Promise<void> {
+    return this.settlement.markUnknown(ref, evidence);
+  }
+}
+
+export function ownedLuna503Store(db: D1Database, ownership: AnalyzerOwnership) {
+  return new OwnedLunaUsageStore(db, ownership, { kind: "luna503" });
+}
+
+export function ownedHistoricalLunaStore(db: D1Database, ownership: AnalyzerOwnership, evidence: HistoricalGeminiEvidence, geminiLimits: GeminiUsageLimits) {
+  return new OwnedLunaUsageStore(db, ownership, { kind: "historical", evidence, geminiLimits });
 }

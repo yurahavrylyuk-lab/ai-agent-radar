@@ -1,5 +1,9 @@
 # Self-improvement changelog
 
+## OpenAI Continuity V2 — human-approved local scope
+
+The owner approved native historical-ambiguity eligibility and potential OpenAI spend within existing quotas. The new lane defaults to disabled. Independent review, verified resource fit and separate human release approval remain required. See the [V2 design](OPENAI_CONTINUITY_DESIGN_V2.md).
+
 ## 2026-11-26 — Reconcile published roadmap milestones
 
 - Recorded Brave request bounds, Email Feedback MVP, and feedback privacy/release compatibility as merged and published on the verified GitHub `main` line. The entries below retain their original implementation-stage evidence.

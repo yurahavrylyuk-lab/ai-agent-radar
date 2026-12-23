@@ -11,3 +11,5 @@ export async function acquireScheduledDay(db: D1Database, logicalDate: string): 
   }
   return admission.meta.changes === 1;
 }
+
+export { acquireOwnedScheduledDay } from "./analyzerOwnership.js";

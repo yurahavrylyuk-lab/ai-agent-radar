@@ -77,14 +77,26 @@ async function boundedBody(response:Response, limit:number):Promise<string> {
   return new TextDecoder("utf-8",{fatal:true}).decode(combined);
 }
 
-export async function requestLuna(batch:PreparedBatch,deps:{apiKey:string;fetch:typeof fetch;monotonicNow:()=>number;timeoutMs?:number}):Promise<LunaTransportResult>{
-  const started=deps.monotonicNow(), timeoutMs=deps.timeoutMs??OPENAI_FALLBACK.timeoutMs, controller=new AbortController();
+interface LunaTransportDependencies { apiKey: string; fetch: typeof fetch; monotonicNow: () => number; timeoutMs?: number }
+
+export function prepareLunaDispatch(batch: PreparedBatch, deps: LunaTransportDependencies): () => Promise<LunaTransportResult> {
   const body=JSON.stringify({model:OPENAI_FALLBACK.model,input:batch.prompt,reasoning:{effort:OPENAI_FALLBACK.reasoning},max_output_tokens:OPENAI_FALLBACK.maxOutputTokens,store:false,stream:false,
     text:{format:{type:"json_schema",name:"radar_batch_v1",strict:true,schema:LUNA_BATCH_SCHEMA}}});
+  const request: RequestInit = { method: "POST", redirect: "manual",
+    headers: { authorization: `Bearer ${deps.apiKey}`, "content-type": "application/json" }, body };
+  return () => dispatchPreparedLuna(deps, request);
+}
+
+export async function requestLuna(batch: PreparedBatch, deps: LunaTransportDependencies): Promise<LunaTransportResult> {
+  return prepareLunaDispatch(batch, deps)();
+}
+
+async function dispatchPreparedLuna(deps: LunaTransportDependencies, request: RequestInit): Promise<LunaTransportResult> {
+  const started=deps.monotonicNow(), timeoutMs=deps.timeoutMs??OPENAI_FALLBACK.timeoutMs, controller=new AbortController();
   let timedOut=false;
   const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs);
   const operation=(async()=>{
-    const response=await deps.fetch(endpoint,{method:"POST",redirect:"manual",signal:controller.signal,headers:{authorization:`Bearer ${deps.apiKey}`,"content-type":"application/json"},body});
+    const response=await deps.fetch(endpoint,{...request,signal:controller.signal});
     let text:string;
     try{text=await boundedBody(response,OPENAI_FALLBACK.responseBodyBytes);}
     catch{if(controller.signal.aborted)throw new DOMException("deadline","AbortError");return {outcome:"invalid_response" as const,usage:null,httpStatus:response.status};}
